@@ -1,0 +1,13 @@
+{
+  "assets": [
+    { "id": "suspicious-side-eye", "file": "suspicious-side-eye.jpg" },
+    { "id": "stunned-webcam-stare", "file": "stunned-webcam-stare.jpg" },
+    { "id": "dog-side-eye", "file": "dog-side-eye.jpg" },
+    { "id": "squinting-grin", "file": "squinting-grin.jpg" },
+    { "id": "timeout-gesture", "file": "timeout-gesture.jpg" },
+    { "id": "confused-closeup", "file": "confused-closeup.jpg" },
+    { "id": "awestruck-looking-up", "file": "awestruck-looking-up.jpg" },
+    { "id": "bibble-screaming", "file": "bibble-screaming.jpg" },
+    { "id": "content-dog", "file": "content-dog.jpg" }
+  ]
+}

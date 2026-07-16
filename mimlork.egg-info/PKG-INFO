@@ -1,0 +1,98 @@
+Metadata-Version: 2.4
+Name: mimlork
+Version: 0.1.0
+Summary: Local macOS desktop app that matches live camera frames to local meme images.
+Requires-Python: >=3.14
+Description-Content-Type: text/markdown
+Requires-Dist: numpy>=1.26
+Requires-Dist: opencv-python>=4.9
+Requires-Dist: PySide6>=6.7
+
+# Mimlork
+
+Mimlork is a small macOS-first desktop app that compares the live default camera image against local meme image files and displays the best matching meme.
+
+The app is local-only for normal use. It does not upload webcam frames, use a backend server, use a database server, or require a browser runtime.
+
+## Install
+
+Use Python 3.14.
+
+```bash
+python3.14 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+```
+
+## Run
+
+```bash
+python -m app.main
+```
+
+The window title is `Mimlork`. The app requests the default camera at `2560x1440`, mirrors the preview, and exits with an error dialog if the camera cannot be used.
+
+## Meme Files
+
+Put static meme images here:
+
+```text
+memes/default-pack/images/
+```
+
+Supported formats:
+
+```text
+.png
+.jpg
+.jpeg
+.webp
+```
+
+Then list the images in `memes/default-pack/manifest.json`:
+
+```json
+{
+  "assets": [
+    { "id": "meme-001", "file": "images/meme-001.webp" },
+    { "id": "meme-002", "file": "images/meme-002.png" }
+  ]
+}
+```
+
+Manifest entries must contain only `id` and `file`. There are no groups, gesture names, labels, or manual mappings in the MVP.
+
+## Matching
+
+At startup, Mimlork loads every valid manifest asset and builds a local visual descriptor for each image. During runtime, it periodically builds the same kind of descriptor for the mirrored camera frame, compares it against all meme descriptors with cosine similarity, and selects the highest-similarity image.
+
+The current MVP uses a lightweight OpenCV/NumPy perceptual descriptor made from color, brightness, thumbnail, and edge information. The interface is intentionally isolated in `app/similarity/embedder.py` so it can later be swapped for MediaPipe Image Embedder, OpenCLIP, or another local image encoder.
+
+To avoid flicker, a new meme is displayed only after the same best match appears repeatedly and the configured cooldown has elapsed.
+
+## Config
+
+Runtime settings live in `configs/runtime.json`:
+
+```json
+{
+  "camera_index": 0,
+  "requested_width": 2560,
+  "requested_height": 1440,
+  "detection_width": 640,
+  "history_size": 12,
+  "required_votes": 8,
+  "cooldown_ms": 1500,
+  "min_similarity": 0.20
+}
+```
+
+## Current Limitations
+
+- The default meme pack starts empty; add local image files and manifest entries before expecting the left panel to show matches.
+- Similarity quality depends on the descriptor backend and may not always match human meme intuition.
+- Some webcams may not support 2K capture even though the app requests it.
+- Matching frames are downscaled for performance.
+- Animated GIF support is not implemented.
+- macOS is the first target.
+- Packaging is intentionally deferred until the MVP behavior is verified.

@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+from app.models import MemeAsset
+
+
+logger = logging.getLogger(__name__)
+
+
+class MemeStore:
+    _supported_suffixes = {".png", ".jpg", ".jpeg", ".webp"}
+
+    def __init__(self, pack_dir: Path) -> None:
+        self._pack_dir = pack_dir.resolve()
+        self._assets: list[MemeAsset] = []
+
+    def load(self) -> list[MemeAsset]:
+        manifest_path = self._pack_dir / "manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            logger.error("Meme manifest was not found: %s", manifest_path)
+            self._assets = []
+            return []
+        except json.JSONDecodeError as exc:
+            logger.error("Meme manifest is invalid JSON at line %d: %s", exc.lineno, manifest_path)
+            self._assets = []
+            return []
+
+        if not isinstance(manifest, dict):
+            logger.error("Meme manifest must contain a JSON object: %s", manifest_path)
+            self._assets = []
+            return []
+
+        entries = manifest.get("assets")
+        if not isinstance(entries, list):
+            logger.error("Meme manifest field 'assets' must be a list: %s", manifest_path)
+            self._assets = []
+            return []
+
+        assets: list[MemeAsset] = []
+        seen_ids: set[str] = set()
+        for position, entry in enumerate(entries):
+            asset = self._parse_entry(entry, seen_ids, position)
+            if asset is not None:
+                seen_ids.add(asset.id)
+                assets.append(asset)
+
+        self._assets = assets
+        if assets:
+            logger.info("Loaded %d meme assets from %s", len(assets), self._pack_dir)
+        else:
+            logger.warning("No valid meme assets were loaded from %s", self._pack_dir)
+        return list(self._assets)
+
+    def all_assets(self) -> list[MemeAsset]:
+        return list(self._assets)
+
+    def _parse_entry(
+        self, entry: Any, seen_ids: set[str], position: int
+    ) -> MemeAsset | None:
+        if not isinstance(entry, dict) or set(entry.keys()) != {"id", "file"}:
+            logger.warning("Ignoring meme manifest entry %d: expected only 'id' and 'file'", position)
+            return None
+
+        asset_id = entry["id"]
+        relative_file = entry["file"]
+        if not isinstance(asset_id, str) or not asset_id.strip() or asset_id in seen_ids:
+            logger.warning("Ignoring meme manifest entry %d: invalid or duplicate id", position)
+            return None
+        if not isinstance(relative_file, str) or not relative_file.strip():
+            logger.warning("Ignoring meme manifest entry %d: invalid file path", position)
+            return None
+
+        path = (self._pack_dir / relative_file).resolve()
+        if not _is_relative_to(path, self._pack_dir):
+            logger.warning("Ignoring meme asset outside pack directory: %s", relative_file)
+            return None
+        if path.suffix.lower() not in self._supported_suffixes:
+            logger.warning("Ignoring meme asset with unsupported extension: %s", relative_file)
+            return None
+        if not path.is_file():
+            logger.warning("Ignoring missing meme asset: %s", relative_file)
+            return None
+
+        return MemeAsset(id=asset_id, file=path)
+
+
+def _is_relative_to(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+    except ValueError:
+        return False
+    return True

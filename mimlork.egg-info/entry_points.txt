@@ -1,0 +1,2 @@
+[console_scripts]
+mimlork = app.main:main
