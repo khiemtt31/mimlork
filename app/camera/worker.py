@@ -8,6 +8,7 @@ import cv2
 from PySide6.QtCore import QObject, Signal, Slot
 
 from app.camera.conversion import cv_bgr_to_qimage, resize_for_matching
+from app.camera.viewport import CameraViewport, crop_frame_to_viewport
 from app.models import RuntimeConfig
 
 
@@ -27,6 +28,8 @@ class CameraWorker(QObject):
         self._capture: cv2.VideoCapture | None = None
         self._last_match_emit = 0.0
         self._match_interval_seconds = config.match_interval_ms / 1000.0
+        self._viewport = CameraViewport()
+        self._viewport_lock = threading.Lock()
 
     @Slot()
     def start(self) -> None:
@@ -46,6 +49,11 @@ class CameraWorker(QObject):
     @Slot()
     def stop(self) -> None:
         self._stop_event.set()
+
+    @Slot(object)
+    def set_viewport(self, viewport: CameraViewport) -> None:
+        with self._viewport_lock:
+            self._viewport = viewport.bounded()
 
     def _open_capture(self) -> cv2.VideoCapture:
         capture = cv2.VideoCapture(self._config.camera_index)
@@ -88,9 +96,17 @@ class CameraWorker(QObject):
             self.frame_ready.emit(cv_bgr_to_qimage(mirrored))
 
             now = time.monotonic()
-            if now - self._last_match_emit >= self._match_interval_seconds:
+            if (
+                self._match_interval_seconds == 0.0
+                or now - self._last_match_emit >= self._match_interval_seconds
+            ):
                 self._last_match_emit = now
-                match_frame = resize_for_matching(mirrored, self._config.detection_width)
+                with self._viewport_lock:
+                    viewport = self._viewport
+                visible_frame = crop_frame_to_viewport(mirrored, viewport)
+                match_frame = resize_for_matching(
+                    visible_frame, self._config.detection_width
+                )
                 self.match_frame_ready.emit(match_frame.copy())
 
             time.sleep(0.001)

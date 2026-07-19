@@ -32,6 +32,7 @@ class MainWindow(QMainWindow):
 
         self.meme_panel = MemePanel(self)
         self.camera_panel = CameraPanel(self)
+        self.camera_panel.viewport_changed.connect(self.on_camera_viewport_changed)
         self.meme_panel.set_placeholder()
         self.camera_panel.set_placeholder()
 
@@ -49,6 +50,8 @@ class MainWindow(QMainWindow):
         self._matching_worker: MatchingWorker | None = None
         self._embedder: ImageEmbedder | None = None
         self._current_asset_id: str | None = None
+        self._match_in_flight = False
+        self._pending_match_frame = None
 
         self._build_matching_index(default_meme_pack_path())
 
@@ -57,6 +60,7 @@ class MainWindow(QMainWindow):
             return
 
         self._camera_worker = CameraWorker(self.runtime_config)
+        self._camera_worker.set_viewport(self.camera_panel.viewport)
         self._camera_thread = QThread(self)
         self._camera_worker.moveToThread(self._camera_thread)
         self._camera_thread.started.connect(self._camera_worker.start)
@@ -77,7 +81,15 @@ class MainWindow(QMainWindow):
     def on_match_frame_ready(self, frame) -> None:
         if self._matching_worker is None:
             return
-        self.match_frame_requested.emit(frame)
+        if self._match_in_flight:
+            self._pending_match_frame = frame
+            return
+        self._dispatch_match_frame(frame)
+
+    @Slot(object)
+    def on_camera_viewport_changed(self, viewport) -> None:
+        if self._camera_worker is not None:
+            self._camera_worker.set_viewport(viewport)
 
     @Slot(str)
     def on_fatal_camera_error(self, message: str) -> None:
@@ -89,18 +101,44 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def on_match_ready(self, result: MatchResult | None) -> None:
-        if result is None:
-            return
-        if self._current_asset_id is not None and result.similarity < self.runtime_config.min_similarity:
-            return
-        self.update_meme(result)
+        self._match_in_flight = False
+        try:
+            if result is None:
+                return
+            if result.similarity < self.runtime_config.min_similarity:
+                return
+            if (
+                self._current_asset_id is not None
+                and result.margin < self.runtime_config.min_switch_margin
+            ):
+                return
+            self.update_meme(result)
+        finally:
+            self._dispatch_pending_match_frame()
 
     def update_meme(self, result: MatchResult) -> None:
         if result.asset_id == self._current_asset_id:
             return
         self._current_asset_id = result.asset_id
         self.meme_panel.set_image(result.file)
-        logger.info("Displayed meme '%s' (similarity %.3f)", result.asset_id, result.similarity)
+        logger.info(
+            "Displayed meme '%s' (similarity %.3f, margin %.3f)",
+            result.asset_id,
+            result.similarity,
+            result.margin,
+        )
+
+    def _dispatch_match_frame(self, frame) -> None:
+        if self._matching_worker is None:
+            return
+        self._match_in_flight = True
+        self.match_frame_requested.emit(frame)
+
+    def _dispatch_pending_match_frame(self) -> None:
+        frame = self._pending_match_frame
+        self._pending_match_frame = None
+        if frame is not None:
+            self._dispatch_match_frame(frame)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._stop_workers()
@@ -127,6 +165,7 @@ class MainWindow(QMainWindow):
         self._matching_thread.start()
 
     def _stop_workers(self) -> None:
+        self._pending_match_frame = None
         if self._camera_worker is not None:
             self._camera_worker.stop()
         if self._camera_thread is not None:
@@ -142,6 +181,7 @@ class MainWindow(QMainWindow):
                 logger.warning("Matching thread did not stop within 2.5 seconds")
             self._matching_thread = None
             self._matching_worker = None
+            self._match_in_flight = False
 
         if self._embedder is not None:
             self._embedder.close()

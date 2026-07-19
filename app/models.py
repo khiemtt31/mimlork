@@ -12,6 +12,7 @@ class RuntimeConfig:
     detection_width: int
     match_interval_ms: int
     min_similarity: float
+    min_switch_margin: float
 
 
 @dataclass(frozen=True)
@@ -31,3 +32,4 @@ class MatchResult:
     asset_id: str
     file: Path
     similarity: float
+    margin: float = 0.0

@@ -3,6 +3,7 @@
   "requested_width": 2560,
   "requested_height": 1440,
   "detection_width": 640,
-  "match_interval_ms": 100,
-  "min_similarity": 0.20
+  "match_interval_ms": 0,
+  "min_similarity": 0.50,
+  "min_switch_margin": 0.06
 }

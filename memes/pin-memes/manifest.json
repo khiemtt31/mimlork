@@ -1,5 +1,10 @@
 {
   "assets": [
+    { "id": "joker-manic-grin", "file": "joker-manic-grin.jpg" },
+    { "id": "wide-eyed-fox", "file": "wide-eyed-fox.jpg" },
+    { "id": "hands-up-surrender", "file": "hands-up-surrender.jpg" },
+    { "id": "thinking-baby", "file": "thinking-baby.jpg" },
+    { "id": "stop-hand", "file": "stop-hand.jpg" },
     { "id": "suspicious-side-eye", "file": "suspicious-side-eye.jpg" },
     { "id": "stunned-webcam-stare", "file": "stunned-webcam-stare.jpg" },
     { "id": "dog-side-eye", "file": "dog-side-eye.jpg" },
@@ -8,6 +13,7 @@
     { "id": "confused-closeup", "file": "confused-closeup.jpg" },
     { "id": "awestruck-looking-up", "file": "awestruck-looking-up.jpg" },
     { "id": "bibble-screaming", "file": "bibble-screaming.jpg" },
-    { "id": "content-dog", "file": "content-dog.jpg" }
+    { "id": "content-dog", "file": "content-dog.jpg" },
+    { "id": "beluga-cat", "file": "beluga-cat.jpg" }
   ]
 }

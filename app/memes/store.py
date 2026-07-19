@@ -51,6 +51,7 @@ class MemeStore:
                 assets.append(asset)
 
         self._assets = assets
+        self._warn_for_unlisted_images(assets)
         if assets:
             logger.info("Loaded %d meme assets from %s", len(assets), self._pack_dir)
         else:
@@ -88,6 +89,21 @@ class MemeStore:
             return None
 
         return MemeAsset(id=asset_id, file=path)
+
+    def _warn_for_unlisted_images(self, assets: list[MemeAsset]) -> None:
+        indexed_files = {asset.file for asset in assets}
+        unlisted_files = sorted(
+            path.name
+            for path in self._pack_dir.iterdir()
+            if path.is_file()
+            and path.suffix.lower() in self._supported_suffixes
+            and path.resolve() not in indexed_files
+        )
+        if unlisted_files:
+            logger.warning(
+                "Meme images not listed in manifest.json will not be indexed: %s",
+                ", ".join(unlisted_files),
+            )
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:

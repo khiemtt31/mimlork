@@ -22,7 +22,7 @@ python -m app.main
 
 The window title is `Mimlork`. The app requests the default camera at `2560x1440`, mirrors the preview, and exits with an error dialog if the camera cannot be used.
 
-Startup and runtime diagnostics are printed in the same terminal. A healthy startup reports 9 loaded assets, 9 indexed embeddings, and the camera's actual capture resolution.
+Startup and runtime diagnostics are printed in the same terminal. A healthy startup reports 15 loaded assets, 15 indexed embeddings, and the camera's actual capture resolution.
 
 ## Meme Files
 
@@ -41,7 +41,7 @@ Supported formats:
 .webp
 ```
 
-Mimlork uses the 9 user-provided images in `memes/pin-memes`. Replace or extend them by adding files and listing them in `memes/pin-memes/manifest.json`:
+Mimlork uses the 15 user-provided images in `memes/pin-memes`. Replace or extend them by adding files and listing them in `memes/pin-memes/manifest.json`:
 
 ```json
 {
@@ -56,11 +56,15 @@ Manifest entries must contain only `id` and `file`. There are no groups, gesture
 
 ## Matching
 
-At startup, Mimlork loads every valid manifest asset and builds a local visual descriptor for each image. During runtime, it periodically builds the same kind of descriptor for the mirrored camera frame, compares it against all meme descriptors with cosine similarity, and selects the highest-similarity image.
+At startup, Mimlork loads every valid manifest asset and builds a local gesture descriptor for each image. During runtime, it builds the same descriptor for the mirrored camera frame, compares it against all meme descriptors, and selects the highest-similarity image.
 
-The current MVP uses a lightweight OpenCV/NumPy perceptual descriptor made from color, brightness, thumbnail, and edge information. The interface is intentionally isolated in `app/similarity/embedder.py` so it can later be swapped for MediaPipe Image Embedder, OpenCLIP, or another local image encoder.
+The descriptor combines four local evidence channels. YuNet and the facial-expression model describe faces; OpenCV Zoo's MP-Person plus MP-Pose models describe 33 body landmarks; MP-Palm plus MP-HandPose describe up to two 21-landmark hands; and a center-weighted gradient-shape descriptor remains the fallback for animals, animated characters, or low-confidence landmark detections. Body and hand coordinates are confidence filtered and normalized for position and scale while preserving gesture orientation. A centered-hand fallback also handles a palm so close that it is larger than the palm detector's normal range. Mirrored meme variants make left/right gestures equivalent.
 
-Matching runs every 100 ms. A new highest-similarity result is displayed immediately, without vote history or cooldown. This favors fast gesture response and may allow more visible switching between close matches.
+Landmarks contribute only when both the live frame and a candidate meme contain the corresponding confident feature. When both body and hand evidence are available they carry 85% of the score; with body only, pose carries 65%; with hands only, hand shape carries 55%. This prevents a hallucinated or one-sided landmark from creating a false match while allowing gesture evidence to outweigh a similar facial expression.
+
+Matching has no fixed sampling delay, vote history, or cooldown. Every camera frame is eligible; while inference is busy, intermediate frames are replaced by the newest available frame instead of being queued. The first result above `min_similarity` is displayed immediately. Later switches require the top two candidates to differ by at least `min_switch_margin`; ambiguous changes keep the current meme. This is confidence gating, not a time delay.
+
+The camera panel has digital zoom controls from 100% to 400%. At zoom levels above 100%, click and drag the camera image to reposition it; the mouse wheel also changes zoom. The visible crop is the same crop sent to the matcher, so the controls can frame a face or gesture without physically moving closer to the camera. Click the percentage button to reset the full camera view.
 
 ## Runtime Flow
 
@@ -69,10 +73,11 @@ flowchart LR
     Files["Local meme files"] --> Store["Validate manifest"]
     Store --> Index["Build meme descriptors once"]
     Camera["Default camera"] --> Mirror["Mirror each frame"]
-    Mirror --> Preview["Right panel preview"]
-    Mirror --> Sample["Downscale every 100 ms"]
-    Sample --> Describe["Build frame descriptor"]
-    Describe --> Search["Cosine similarity search"]
+    Mirror --> Viewport["Apply zoom/pan viewport"]
+    Viewport --> Preview["Right panel preview"]
+    Viewport --> Sample["Keep latest frame"]
+    Sample --> Describe["Face + body + hands + shape"]
+    Describe --> Search["Weighted gesture similarity"]
     Index --> Search
     Search --> Display["Immediately update left panel"]
 ```
@@ -80,9 +85,9 @@ flowchart LR
 ## MVP Phase Status
 
 - Phase 1 complete: Python 3.14 project, validated JSON config, data models, and launchable dark split-screen shell.
-- Phase 2 complete: mirrored default camera capture, 9 user-provided local assets, direct descriptor matching every 100 ms, immediate display updates, and clean shutdown.
-- Phase 3 complete: equal resizable panels, contain scaling, rounded dark containers, visual-only placeholders, and camera failure dialog.
-- Phase 4 smoke-checked: package imports, asset validation, 9/9 embedding build, self-match search, immediate result updates, offscreen UI structure, live camera capture, end-to-end meme selection, and worker shutdown.
+- Phase 2 complete: mirrored default camera capture, 15 user-provided local assets, latest-frame descriptor matching without a fixed sampling delay, immediate display updates, and clean shutdown.
+- Phase 3 complete: equal resizable panels, contain scaling, rounded dark containers, camera zoom/pan framing, visual-only placeholders, and camera failure dialog.
+- Phase 4 smoke-checked: package imports, asset validation, 15/15 embedding build, self-match and mirrored-frame search, immediate result updates, offscreen UI structure, live camera capture, end-to-end meme selection, and worker shutdown.
 
 The live camera smoke check on the development Mac negotiated `1552x1552` after the app requested `2560x1440`. Camera hardware is allowed to choose a supported fallback resolution.
 
@@ -96,15 +101,21 @@ Runtime settings live in `configs/runtime.json`:
   "requested_width": 2560,
   "requested_height": 1440,
   "detection_width": 640,
-  "match_interval_ms": 100,
-  "min_similarity": 0.20
+  "match_interval_ms": 0,
+  "min_similarity": 0.50,
+  "min_switch_margin": 0.06
 }
 ```
+
+`match_interval_ms: 0` disables fixed-interval throttling. Matching continuously processes the newest frame while allowing only one inference at a time, so slow frames cannot build a stale queue. `min_similarity: 0.50` rejects the weak 0.2–0.4 matches that the earlier shape-only gesture fallback allowed.
 
 ## Current Limitations
 
 - Meme image ownership and licensing remain the responsibility of the supplied asset owner.
-- Similarity quality depends on the descriptor backend and may not always match human meme intuition.
+- Facial-expression classes are limited to angry, disgust, fearful, happy, neutral, sad, and surprised; concepts such as confusion are inferred from nearby visual expressions.
+- Non-human and animated faces fall back partly or entirely to gradient-shape matching.
+- Pose matching is designed for a primary person and up to two hands; crowded multi-person scenes are not classified independently.
+- Static image similarity recognizes held gestures, not motion sequences such as waving.
 - Some webcams may not support 2K capture even though the app requests it.
 - Matching frames are downscaled for performance.
 - Animated GIF support is not implemented.
@@ -113,7 +124,8 @@ Runtime settings live in `configs/runtime.json`:
 
 ## Recommended Next Steps
 
-- Replace the perceptual descriptor with a stronger local embedding model while keeping the current `ImageEmbedder` interface.
+- Add a local cross-species semantic vision encoder when Python 3.14-compatible model support is practical.
+- Collect labeled webcam recreations of each meme to calibrate per-pack thresholds and measure confusion, rather than relying only on image self-matching.
 - Add optional animated GIF playback after static matching quality is satisfactory.
 - Add meme-pack reload support so assets can change without restarting the app.
 - Package and sign the macOS application after testing on multiple camera models.

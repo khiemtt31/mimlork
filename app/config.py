@@ -25,6 +25,7 @@ def load_runtime_config(path: Path) -> RuntimeConfig:
         detection_width=_int(data, "detection_width"),
         match_interval_ms=_int(data, "match_interval_ms"),
         min_similarity=_float(data, "min_similarity"),
+        min_switch_margin=_float(data, "min_switch_margin"),
     )
     _validate(config)
     return config
@@ -51,7 +52,11 @@ def _validate(config: RuntimeConfig) -> None:
         raise RuntimeError("Requested camera dimensions must be positive")
     if config.detection_width <= 0:
         raise RuntimeError("Runtime config field 'detection_width' must be positive")
-    if config.match_interval_ms <= 0:
-        raise RuntimeError("Runtime config field 'match_interval_ms' must be positive")
+    if config.match_interval_ms < 0:
+        raise RuntimeError(
+            "Runtime config field 'match_interval_ms' must be zero or positive"
+        )
     if not 0.0 <= config.min_similarity <= 1.0:
         raise RuntimeError("Runtime config field 'min_similarity' must be between 0 and 1")
+    if not 0.0 <= config.min_switch_margin <= 1.0:
+        raise RuntimeError("Runtime config field 'min_switch_margin' must be between 0 and 1")
