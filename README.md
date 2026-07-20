@@ -1,10 +1,14 @@
 # Mimlork
 
-Mimlork is a small macOS-first desktop app that compares the live default camera image against local meme image files and displays the best matching meme.
+Mimlork is a local macOS-first desktop app that matches a live webcam gesture to local meme images. Version 0.2 replaces the former face, expression, pose, palm, and hand model stack with one foreground model and one measurable similarity operation.
 
-The app is local-only for normal use. It does not upload webcam frames, use a backend server, use a database server, or require a browser runtime.
+```text
+image → PPHumanSeg mask → normalized silhouette vector → cosine similarity
+```
 
-## Install
+Normal use is offline. Frames are not uploaded, and the app does not require a server, browser runtime, or external API.
+
+## Install and Run
 
 Use Python 3.14.
 
@@ -12,88 +16,85 @@ Use Python 3.14.
 python3.14 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
-```
-
-## Run
-
-```bash
 python -m app.main
 ```
 
-The window title is `Mimlork`. The app requests the default camera at `2560x1440`, mirrors the preview, and exits with an error dialog if the camera cannot be used.
+The main window provides a mirrored camera preview, matched meme image, meme name, similarity score, start/stop controls, embedding rebuild control, status area, and top-five diagnostics. Camera matching begins automatically; the controls allow it to be stopped and restarted.
 
-Startup and runtime diagnostics are printed in the same terminal. A healthy startup reports 15 loaded assets, 15 indexed embeddings, and the camera's actual capture resolution.
+## How Matching Works
 
-## Meme Files
+PPHumanSeg is the only pretrained model. It extracts the primary human foreground from each camera frame and human meme reference. Mimlork then discards the image pixels and builds a 3,216-value vector from only the binary mask:
 
-Put static meme images here:
+- normalized 48×48 silhouette occupancy;
+- signed foreground/background distance field;
+- contour-orientation histograms;
+- horizontal and vertical silhouette projections.
 
-```text
-memes/pin-memes/
+Each component and the combined vector are L2-normalized. Meme references are compared with a camera vector by cosine similarity:
+
+```python
+score = float(meme_vectors @ camera_vector)
 ```
 
-Supported formats:
+RGB, clothing color, skin tone, background color, face classes, landmark coordinates, and model-voting weights are not present in the searchable vector. The foreground model itself necessarily receives RGB input to produce its binary mask.
+
+For animal, cartoon, or other non-human meme references, a deterministic reference-only GrabCut fallback creates a binary foreground mask. A live frame must contain a person segmented by PPHumanSeg; otherwise the status area reports `No person detected` and the matcher does not force a result.
+
+## Embedding Database
+
+Meme embeddings are precomputed at:
 
 ```text
-.png
-.jpg
-.jpeg
-.webp
+data/embeddings/meme_embeddings.npz
 ```
 
-Mimlork uses the 15 user-provided images in `memes/pin-memes`. Replace or extend them by adding files and listing them in `memes/pin-memes/manifest.json`:
+The database stores the model name, vector dimension, creation time, source signature, reference metadata, and normalized vectors. It is rebuilt automatically when the model, manifest, image content, or database format changes. The UI's `Rebuild embeddings` button performs an explicit rebuild in the long-lived inference thread, so the preview remains responsive.
+
+Build it from the command line with:
+
+```bash
+python -m scripts.build_meme_embeddings
+```
+
+Each source image produces original and mirrored vectors. References with the same meme ID are grouped and their maximum score is used. This supports multiple reference images without a classifier.
+
+## Meme Pack
+
+Images and the manifest live in `memes/pin-memes/`. Supported formats are PNG, JPEG, and WebP.
 
 ```json
 {
   "assets": [
-    { "id": "dog-side-eye", "file": "dog-side-eye.jpg" },
+    { "id": "thinking-baby", "name": "Thinking Baby", "file": "thinking-baby.jpg" },
     { "id": "timeout-gesture", "file": "timeout-gesture.jpg" }
   ]
 }
 ```
 
-Manifest entries must contain only `id` and `file`. There are no groups, gesture names, labels, or manual mappings in the MVP.
+`name` is optional and defaults to a title-cased ID. To add multiple references for one meme, add multiple entries with the same `id` and different files. File paths must remain inside the pack directory.
 
-## Matching
+## Runtime Behavior
 
-At startup, Mimlork loads every valid manifest asset and builds a local gesture descriptor for each image. During runtime, it builds the same descriptor for the mirrored camera frame, compares it against all meme descriptors, and selects the highest-similarity image.
+Matching runs at a controlled 500 ms interval. The UI owns a latest-frame gate: one inference can run at a time, and repeated camera events replace one pending frame rather than creating threads or an unbounded queue.
 
-The descriptor combines four local evidence channels. YuNet and the facial-expression model describe faces; OpenCV Zoo's MP-Person plus MP-Pose models describe 33 body landmarks; MP-Palm plus MP-HandPose describe up to two 21-landmark hands; and a center-weighted gradient-shape descriptor remains the fallback for animals, animated characters, or low-confidence landmark detections. Body and hand coordinates are confidence filtered and normalized for position and scale while preserving gesture orientation. A centered-hand fallback also handles a palm so close that it is larger than the palm detector's normal range. Mirrored meme variants make left/right gestures equivalent.
-
-Landmarks contribute only when both the live frame and a candidate meme contain the corresponding confident feature. When both body and hand evidence are available they carry 85% of the score; with body only, pose carries 65%; with hands only, hand shape carries 55%. This prevents a hallucinated or one-sided landmark from creating a false match while allowing gesture evidence to outweigh a similar facial expression.
-
-Matching has no fixed sampling delay, vote history, or cooldown. Every camera frame is eligible; while inference is busy, intermediate frames are replaced by the newest available frame instead of being queued. The first result above `min_similarity` is displayed immediately. Later switches require the top two candidates to differ by at least `min_switch_margin`; ambiguous changes keep the current meme. This is confidence gating, not a time delay.
-
-The camera panel has digital zoom controls from 100% to 400%. At zoom levels above 100%, click and drag the camera image to reposition it; the mouse wheel also changes zoom. The visible crop is the same crop sent to the matcher, so the controls can frame a face or gesture without physically moving closer to the camera. Click the percentage button to reset the full camera view.
-
-## Runtime Flow
+Low-confidence results below `min_similarity` are rejected. A five-result rolling vote and `min_switch_margin` stabilize switches. A challenger with a smaller score lead still replaces the displayed meme after it remains top-ranked for the full history window, so a valid top result cannot be blocked indefinitely. The top five raw matches remain visible for measurement while the meme panel shows only the stabilized winner.
 
 ```mermaid
 flowchart LR
-    Files["Local meme files"] --> Store["Validate manifest"]
-    Store --> Index["Build meme descriptors once"]
-    Camera["Default camera"] --> Mirror["Mirror each frame"]
-    Mirror --> Viewport["Apply zoom/pan viewport"]
-    Viewport --> Preview["Right panel preview"]
-    Viewport --> Sample["Keep latest frame"]
-    Sample --> Describe["Face + body + hands + shape"]
-    Describe --> Search["Weighted gesture similarity"]
-    Index --> Search
-    Search --> Display["Immediately update left panel"]
+    Files["Manifest meme references"] --> Build["Build original and mirrored mask vectors"]
+    Build --> Cache["Validated NPZ database"]
+    Camera["Mirrored camera frame"] --> Segment["One PPHumanSeg inference"]
+    Segment --> Mask["Binary human mask"]
+    Mask --> Vector["Color-free geometry vector"]
+    Cache --> Search["Cosine similarity and max per meme ID"]
+    Vector --> Search
+    Search --> Stable["Threshold and temporal stabilization"]
+    Stable --> UI["Matched meme, name, and score"]
 ```
 
-## MVP Phase Status
+## Configuration
 
-- Phase 1 complete: Python 3.14 project, validated JSON config, data models, and launchable dark split-screen shell.
-- Phase 2 complete: mirrored default camera capture, 15 user-provided local assets, latest-frame descriptor matching without a fixed sampling delay, immediate display updates, and clean shutdown.
-- Phase 3 complete: equal resizable panels, contain scaling, rounded dark containers, camera zoom/pan framing, visual-only placeholders, and camera failure dialog.
-- Phase 4 smoke-checked: package imports, asset validation, 15/15 embedding build, self-match and mirrored-frame search, immediate result updates, offscreen UI structure, live camera capture, end-to-end meme selection, and worker shutdown.
-
-The live camera smoke check on the development Mac negotiated `1552x1552` after the app requested `2560x1440`. Camera hardware is allowed to choose a supported fallback resolution.
-
-## Config
-
-Runtime settings live in `configs/runtime.json`:
+All runtime settings are centralized in `configs/runtime.json`:
 
 ```json
 {
@@ -101,31 +102,45 @@ Runtime settings live in `configs/runtime.json`:
   "requested_width": 2560,
   "requested_height": 1440,
   "detection_width": 640,
-  "match_interval_ms": 0,
-  "min_similarity": 0.50,
-  "min_switch_margin": 0.06
+  "match_interval_ms": 500,
+  "min_similarity": 0.55,
+  "min_switch_margin": 0.05,
+  "result_history_size": 5,
+  "top_k": 5,
+  "model_file": "models/opencv/human_segmentation_pphumanseg_2023mar.onnx",
+  "meme_directory": "memes/pin-memes",
+  "embedding_file": "data/embeddings/meme_embeddings.npz"
 }
 ```
 
-`match_interval_ms: 0` disables fixed-interval throttling. Matching continuously processes the newest frame while allowing only one inference at a time, so slow frames cannot build a stale queue. `min_similarity: 0.50` rejects the weak 0.2–0.4 matches that the earlier shape-only gesture fallback allowed.
+## Offline Validation
 
-## Current Limitations
+Pass camera-like sample images to:
 
-- Meme image ownership and licensing remain the responsibility of the supplied asset owner.
-- Facial-expression classes are limited to angry, disgust, fearful, happy, neutral, sad, and surprised; concepts such as confusion are inferred from nearby visual expressions.
-- Non-human and animated faces fall back partly or entirely to gradient-shape matching.
-- Pose matching is designed for a primary person and up to two hands; crowded multi-person scenes are not classified independently.
-- Static image similarity recognizes held gestures, not motion sequences such as waving.
-- Some webcams may not support 2K capture even though the app requests it.
-- Matching frames are downscaled for performance.
-- Animated GIF support is not implemented.
-- macOS is the first target.
-- Packaging is intentionally deferred until the MVP behavior is verified.
+```bash
+python -m scripts.validate_samples test_samples/sample_rock.jpg test_samples/sample_thinking.jpg
+```
 
-## Recommended Next Steps
+The command prints the best result, similarity, and configured top K. It reports unreadable images and samples without a segmented person without crashing.
 
-- Add a local cross-species semantic vision encoder when Python 3.14-compatible model support is practical.
-- Collect labeled webcam recreations of each meme to calibrate per-pack thresholds and measure confusion, rather than relying only on image self-matching.
-- Add optional animated GIF playback after static matching quality is satisfactory.
-- Add meme-pack reload support so assets can change without restarting the app.
-- Package and sign the macOS application after testing on multiple camera models.
+Run the repository checks with:
+
+```bash
+.venv/bin/python -m unittest discover -v
+.venv/bin/python -m compileall -q app scripts tests
+.venv/bin/python -m pip check
+git diff --check
+```
+
+## Known Limitations
+
+- Silhouettes represent held body/arm gestures well but do not encode internal facial expressions such as an eyebrow raise.
+- PPHumanSeg is human-specific. Animal/cartoon fallbacks are available for stored references, not live subject detection.
+- Normalizing translation and scale improves pose comparison but removes some original composition information.
+- Similar outlines can produce high scores; the default threshold is a starting point and should be calibrated with real webcam recreations.
+- Static vectors cannot recognize motion sequences such as waving.
+- Text overlays are ignored only when they remain outside the extracted foreground; text crossing a subject can affect the mask.
+- Crowded scenes are represented as one combined foreground mask.
+- Matching frames are downscaled for performance, and camera hardware may negotiate a lower resolution than requested.
+
+See `docs/rebuild-report.md` for the audit, migration/removal report, and recommended experiments. See `guideline.md` for the codebase reading guide.

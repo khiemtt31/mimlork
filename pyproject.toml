@@ -1,7 +1,7 @@
 [project]
 name = "mimlork"
-version = "0.1.0"
-description = "Local macOS desktop app that matches live camera frames to local meme images."
+version = "0.2.0"
+description = "Local silhouette-vector webcam-to-meme matcher."
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [

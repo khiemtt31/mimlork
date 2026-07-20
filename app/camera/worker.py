@@ -93,6 +93,7 @@ class CameraWorker(QObject):
 
             failed_reads = 0
             mirrored = cv2.flip(frame, 1)
+            logger.debug("Frame captured")
             self.frame_ready.emit(cv_bgr_to_qimage(mirrored))
 
             now = time.monotonic()

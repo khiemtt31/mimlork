@@ -1,1 +1,0 @@
-"""Local image similarity helpers."""

@@ -3,7 +3,12 @@
   "requested_width": 2560,
   "requested_height": 1440,
   "detection_width": 640,
-  "match_interval_ms": 0,
-  "min_similarity": 0.50,
-  "min_switch_margin": 0.06
+  "match_interval_ms": 500,
+  "min_similarity": 0.55,
+  "min_switch_margin": 0.05,
+  "result_history_size": 5,
+  "top_k": 5,
+  "model_file": "models/opencv/human_segmentation_pphumanseg_2023mar.onnx",
+  "meme_directory": "memes/pin-memes",
+  "embedding_file": "data/embeddings/meme_embeddings.npz"
 }

@@ -43,11 +43,11 @@ class MemeStore:
             return []
 
         assets: list[MemeAsset] = []
-        seen_ids: set[str] = set()
+        seen_files: set[Path] = set()
         for position, entry in enumerate(entries):
-            asset = self._parse_entry(entry, seen_ids, position)
+            asset = self._parse_entry(entry, seen_files, position)
             if asset is not None:
-                seen_ids.add(asset.id)
+                seen_files.add(asset.file)
                 assets.append(asset)
 
         self._assets = assets
@@ -62,16 +62,24 @@ class MemeStore:
         return list(self._assets)
 
     def _parse_entry(
-        self, entry: Any, seen_ids: set[str], position: int
+        self, entry: Any, seen_files: set[Path], position: int
     ) -> MemeAsset | None:
-        if not isinstance(entry, dict) or set(entry.keys()) != {"id", "file"}:
-            logger.warning("Ignoring meme manifest entry %d: expected only 'id' and 'file'", position)
+        allowed_keys = {"id", "file", "name"}
+        if (
+            not isinstance(entry, dict)
+            or not {"id", "file"}.issubset(entry)
+            or not set(entry).issubset(allowed_keys)
+        ):
+            logger.warning(
+                "Ignoring meme manifest entry %d: expected 'id', 'file', and optional 'name'",
+                position,
+            )
             return None
 
         asset_id = entry["id"]
         relative_file = entry["file"]
-        if not isinstance(asset_id, str) or not asset_id.strip() or asset_id in seen_ids:
-            logger.warning("Ignoring meme manifest entry %d: invalid or duplicate id", position)
+        if not isinstance(asset_id, str) or not asset_id.strip():
+            logger.warning("Ignoring meme manifest entry %d: invalid id", position)
             return None
         if not isinstance(relative_file, str) or not relative_file.strip():
             logger.warning("Ignoring meme manifest entry %d: invalid file path", position)
@@ -87,8 +95,18 @@ class MemeStore:
         if not path.is_file():
             logger.warning("Ignoring missing meme asset: %s", relative_file)
             return None
+        if path in seen_files:
+            logger.warning("Ignoring duplicate meme file: %s", relative_file)
+            return None
 
-        return MemeAsset(id=asset_id, file=path)
+        configured_name = entry.get("name")
+        if configured_name is not None and (
+            not isinstance(configured_name, str) or not configured_name.strip()
+        ):
+            logger.warning("Ignoring meme manifest entry %d: invalid name", position)
+            return None
+        name = configured_name.strip() if configured_name else _display_name(asset_id)
+        return MemeAsset(id=asset_id.strip(), name=name, file=path)
 
     def _warn_for_unlisted_images(self, assets: list[MemeAsset]) -> None:
         indexed_files = {asset.file for asset in assets}
@@ -112,3 +130,7 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _display_name(asset_id: str) -> str:
+    return asset_id.replace("-", " ").replace("_", " ").title()

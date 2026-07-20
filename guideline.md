@@ -1,312 +1,500 @@
-# Mimlork Codebase Reading Guide
+# Mimlork Codebase Guide
 
-This guide explains how Mimlork is structured, how data moves through the app, and which files to read when changing a feature. Read it alongside `README.md`: the README explains the product, while this file explains the implementation.
+This guide is for reading and understanding the Mimlork source code. Start here if
+the folder structure, Qt threads, or image-matching pipeline are unfamiliar. The
+[README](README.md) explains what the product does; this guide explains where the
+behavior lives and how data moves through the Python code.
 
-## 1. Start With the Mental Model
+## 1. The One-Minute Mental Model
 
-Mimlork is a local PySide6 desktop application with three main responsibilities:
+Mimlork is one local desktop application. It reads webcam frames, turns the visible
+person into a color-free silhouette vector, compares that vector with cached meme
+vectors, and displays a stable result.
 
-1. Load and describe the configured meme images once during startup.
-2. Continuously capture, mirror, crop, and describe live camera frames.
-3. Compare each live descriptor with the meme index and display the strongest confident match.
+```mermaid
+flowchart LR
+    webcam[/Webcam frame/]
+    viewport[Mirror and crop]
+    encoder[Create silhouette vector]
+    database[(Meme vectors)]
+    search[Rank by cosine similarity]
+    stabilizer[Choose stable result]
+    screen[/Display meme/]
 
-`MainWindow` is the coordinator. It owns the UI panels, camera worker, matching worker, and the state used to prevent slow inference from building a stale frame queue.
+    webcam --> viewport --> encoder --> search
+    database --> search
+    search --> stabilizer --> screen
+```
+
+Four ideas explain most of the repository:
+
+| Term | Plain meaning | Where to see it |
+|---|---|---|
+| Qt signal | A message sent from one object to another | `MainWindow` signal connections |
+| Worker thread | A place for camera or model work that must not freeze the UI | `CameraWorker`, `InferenceWorker` |
+| Subject mask | A black-and-white image where white means foreground person | `GestureEncoder.extract_subject_mask` |
+| Embedding | A fixed list of 3,216 numbers describing silhouette geometry | `encode_mask` |
+| Stabilizer | Logic that stops a single noisy frame from immediately changing the displayed meme | `TemporalStabilizer` |
+
+## 2. Repository Map
+
+Read the tree by responsibility, not alphabetically:
+
+```text
+mimlork/
+├── app/
+│   ├── main.py                  program entry point
+│   ├── config.py                reads and validates runtime.json
+│   ├── models.py                shared data objects
+│   ├── paths.py                 project-relative path helpers
+│   ├── camera/
+│   │   ├── worker.py            opens camera and emits frames
+│   │   ├── viewport.py          zoom, pan, and crop calculations
+│   │   └── conversion.py        OpenCV-to-Qt image conversion and resizing
+│   ├── embeddings/
+│   │   ├── encoder.py           PPHumanSeg mask and 3,216-value vector
+│   │   ├── database.py          NPZ cache, cosine search, and ranking
+│   │   └── similarity.py        score helper and temporal stabilizer
+│   ├── memes/
+│   │   ├── store.py             validates manifest entries
+│   │   └── matcher.py           connects the encoder to database search
+│   ├── workers/
+│   │   └── inference.py         runs matching away from the UI thread
+│   └── ui/
+│       ├── main_window.py       application coordinator
+│       ├── camera_panel.py      preview, zoom, and drag UI
+│       └── meme_panel.py        selected meme display
+├── configs/runtime.json         runtime settings
+├── memes/pin-memes/             images and manifest.json
+├── models/opencv/               PPHumanSeg ONNX model and license
+├── data/embeddings/             generated meme_embeddings.npz cache
+├── scripts/                     database build and sample validation commands
+├── tests/                       behavior tests grouped by subsystem
+├── README.md                    product and usage documentation
+└── docs/rebuild-report.md       architecture change record and limitations
+```
+
+The small `__init__.py` files only mark Python packages. They contain no runtime
+logic. The ONNX model and NPZ database are binary files; understand the Python code
+that loads them instead of trying to read the binaries as text.
+
+## 3. Recommended Reading Order
+
+Do not begin with the 278-line encoder. Follow one path through the application:
+
+| Order | File | Question to answer |
+|---:|---|---|
+| 1 | `app/main.py` | How does the program start? |
+| 2 | `app/models.py` and `configs/runtime.json` | What data and settings are shared? |
+| 3 | `app/ui/main_window.py` | Which objects are created and connected? |
+| 4 | `app/camera/worker.py` | How does one webcam frame enter the app? |
+| 5 | `app/workers/inference.py` | How does a frame become a UI update? |
+| 6 | `app/memes/matcher.py` | Where are encoding and search joined? |
+| 7 | `app/embeddings/database.py` | How are candidates scored and ranked? |
+| 8 | `app/embeddings/similarity.py` | Why can raw top-1 differ from the displayed meme? |
+| 9 | `app/embeddings/encoder.py` | How is the silhouette vector built? |
+| 10 | matching files in `tests/` | What behavior must remain true? |
+
+For a first pass, read only class names, method names, signal connections, and
+return values. Read the NumPy and OpenCV calculations on a second pass.
+
+## 4. Data You Will See Moving Through the Code
+
+The pipeline changes one frame through these types:
+
+```text
+OpenCV camera frame
+    np.ndarray, BGR color, height × width × 3
+
+Subject mask
+    np.ndarray, black/white, height × width
+
+Gesture vector
+    np.ndarray, float32, shape (3216,), L2 norm = 1
+
+Raw matches
+    tuple[MatchResult, ...], sorted best score first
+
+Selected result
+    MatchResult | None, chosen by TemporalStabilizer
+
+UI update
+    MatchUpdate, contains selected result, raw top matches, timings, and status
+```
+
+The shared dataclasses are in `app/models.py`:
+
+- `RuntimeConfig` holds validated settings.
+- `MemeAsset` describes one manifest image.
+- `MatchResult` describes one ranked meme and its similarity.
+- `MatchUpdate` is the complete message sent from inference to the UI.
+
+## 5. Startup Flow
+
+The console command `mimlork` points to `app.main:main` in `pyproject.toml`.
 
 ```mermaid
 flowchart TD
-    Main["app/main.py<br/>Application entry point"] --> Window["app/ui/main_window.py<br/>Coordinator"]
+    launch([Run Mimlork])
+    main[Create QApplication]
+    config[Load runtime.json]
+    window[Construct MainWindow]
+    manifest[Load meme manifest]
+    model[Load PPHumanSeg]
+    signature[Check embedding signature]
+    valid{Cache valid?}
+    cache[(Load NPZ cache)]
+    rebuild[Rebuild meme vectors]
+    inference[Start inference thread]
+    show[Show window]
+    camera[Start camera thread]
 
-    Window --> MemeUI["app/ui/meme_panel.py<br/>Matched image display"]
-    Window --> CameraUI["app/ui/camera_panel.py<br/>Preview and controls"]
-
-    Window --> CameraWorker["app/camera/worker.py<br/>Camera thread"]
-    CameraUI --> Viewport["app/camera/viewport.py<br/>Zoom and pan state"]
-    Viewport --> CameraWorker
-
-    Window --> Store["app/memes/store.py<br/>Manifest validation"]
-    Store --> Manifest["memes/pin-memes/manifest.json"]
-
-    Window --> Index["app/similarity/index.py<br/>Descriptor index"]
-    Index --> Embedder["app/similarity/embedder.py<br/>Image descriptor creation"]
-    Embedder --> Landmarks["app/similarity/landmarks.py<br/>Body and hand models"]
-    Index --> Matcher["app/similarity/matcher.py<br/>Similarity math"]
-
-    Window --> MatchWorker["app/similarity/worker.py<br/>Matching thread"]
-    MatchWorker --> Index
+    launch --> main --> config --> window
+    window --> manifest --> model --> signature --> valid
+    valid -->|Yes| cache --> inference
+    valid -->|No| rebuild --> inference
+    inference --> show --> camera
 ```
 
-## 2. Recommended Reading Order
+Step by step:
 
-Read the code in this order. It follows the real application lifecycle and avoids jumping into low-level image math before understanding why it exists.
+1. `app/main.py` configures logging and creates `QApplication`.
+2. `load_runtime_config` reads and validates `configs/runtime.json`.
+3. `MainWindow.__init__` builds widgets and calls `_build_matching_pipeline`.
+4. `MemeStore.load` validates `memes/pin-memes/manifest.json`.
+5. `GestureEncoder` loads the ONNX model once.
+6. `MemeEmbeddingDatabase.load_or_rebuild` loads a valid cache or regenerates it.
+7. `MainWindow` creates one long-lived `InferenceWorker` and moves it to a
+   `QThread`.
+8. The window appears, then `QTimer.singleShot` starts the camera.
 
-### Step 1: Configuration and shared data
+The model and embedding database are not created for every frame. They remain in
+memory until the window closes.
 
-- `app/models.py` contains the small immutable data objects shared between modules:
-  - `RuntimeConfig`
-  - `MemeAsset`
-  - `MatchResult`
-- `app/paths.py` resolves project-relative config, meme, and model paths.
-- `app/config.py` loads and validates `configs/runtime.json`.
-
-Important idea: configuration validation happens before the window starts. Invalid values raise `RuntimeError` instead of allowing partially valid runtime state.
-
-### Step 2: Application startup
-
-- `app/main.py` creates `QApplication`, loads runtime configuration, constructs `MainWindow`, and schedules camera startup.
-- `app/ui/main_window.py` builds the UI and matching index in its constructor. The camera starts afterward through `QTimer.singleShot`.
+## 6. One Live Frame from Camera to Screen
 
 ```mermaid
-sequenceDiagram
-    participant Entry as app.main
-    participant Config as app.config
-    participant Window as MainWindow
-    participant Store as MemeStore
-    participant Index as MemeEmbeddingIndex
-    participant MatchThread as Matching thread
-    participant CameraThread as Camera thread
+flowchart TD
+    capture[/VideoCapture read/]
+    mirror[Mirror frame]
+    preview[Convert to QImage]
+    cameraPanel[/Paint preview/]
+    sample{500 ms elapsed?}
+    crop[Apply viewport crop]
+    resize[Resize for detection]
+    gate{Inference busy?}
+    newest[Replace pending frame]
+    encode[Segment and encode]
+    rank[Search top matches]
+    stable[Stabilize selection]
+    update[Build MatchUpdate]
+    ui[/Update labels and meme/]
 
-    Entry->>Config: load runtime.json
-    Config-->>Entry: RuntimeConfig
-    Entry->>Window: construct
-    Window->>Store: load manifest assets
-    Store-->>Window: validated MemeAsset list
-    Window->>Index: build descriptors
-    Window->>MatchThread: start MatchingWorker
-    Entry->>Window: show window
-    Entry->>Window: start_camera on next event-loop turn
-    Window->>CameraThread: start CameraWorker
+    capture --> mirror
+    mirror --> preview --> cameraPanel
+    mirror --> sample
+    sample -->|No| capture
+    sample -->|Yes| crop --> resize --> gate
+    gate -->|Yes| newest
+    gate -->|No| encode --> rank --> stable --> update --> ui
+    newest -.->|After active job| encode
 ```
 
-### Step 3: Meme pack loading
+Important details:
 
-- `memes/pin-memes/manifest.json` is the source of truth for which images are searchable.
-- `app/memes/store.py` validates every manifest entry and creates `MemeAsset` objects.
-- Images that exist in the directory but are absent from the manifest are not indexed. The store logs a warning for them.
+- `CameraWorker` mirrors every frame before both preview and matching.
+- The preview is emitted immediately; it does not wait for the model.
+- Zoom and pan use the same `CameraViewport` for what the user sees and what the
+  matcher receives.
+- `match_interval_ms` controls how often a frame is sampled for inference.
+- `LatestFrameGate` allows one active inference and at most one pending frame.
+  When busy, a newer frame replaces the older pending frame.
+- `InferenceWorker.process_frame` creates a `MatchUpdate` and emits `match_ready`.
+- `MainWindow.on_match_ready` is back on the GUI thread and may safely update
+  widgets.
 
-The manifest intentionally supports only `id` and `file`. Matching behavior is inferred from image content; there is no manual gesture-to-file mapping.
+## 7. Raw Top Matches Versus the Displayed Meme
 
-### Step 4: Descriptor generation and similarity
+This distinction explains many apparent UI bugs:
 
-Read these files together:
+1. `MemeEmbeddingDatabase.search` returns raw top matches for the current frame.
+2. `TemporalStabilizer.update` chooses which result is safe to display.
+3. The debug label shows raw results, while the large meme panel shows the
+   stabilized result.
 
-- `app/similarity/embedder.py` turns an image into a `GestureDescriptor`.
-- `app/similarity/landmarks.py` runs the person, pose, palm, and hand OpenCV DNN models and decodes their landmarks.
-- `app/similarity/matcher.py` defines descriptor types and similarity formulas.
-- `app/similarity/index.py` stores meme descriptors and searches them.
-
-Each meme receives two descriptors at startup: its original image and a fully recomputed horizontally mirrored image. A camera frame receives one descriptor because the camera preview has already been mirrored.
+Therefore, raw top-1 and the displayed meme can temporarily be different.
 
 ```mermaid
-flowchart LR
-    Image["Meme or camera image"] --> Detect["Detect primary face with YuNet"]
-    Image --> Person["MP-Person then 33-point MP-Pose"]
-    Image --> Palm["MP-Palm then 21-point MP-HandPose"]
-    Detect --> Subject["Crop around face or center subject"]
-    Subject --> Shape["Shape descriptor<br/>orientation, edges, contrast"]
-    Detect --> Face["Align face"]
-    Face --> Expression["Expression model"]
-    Face --> Geometry["Five-landmark geometry"]
-    Person --> Pose["Confidence-filtered body geometry"]
-    Palm --> Hands["Up to two hand geometries"]
-    Shape --> Descriptor["GestureDescriptor"]
-    Expression --> Descriptor
-    Geometry --> Descriptor
-    Pose --> Descriptor
-    Hands --> Descriptor
+flowchart TD
+    matches[/Raw ranked matches/]
+    confident{Top score meets minimum?}
+    empty{Full window empty?}
+    same{No current result or same ID?}
+    majority{Challenger has majority?}
+    margin{Lead meets switch margin?}
+    persistent{Same top ID for full window?}
+    keepWeak[Keep current meme]
+    keepVote[Keep current meme]
+    keepMargin[Keep current meme]
+    clear[Clear displayed result]
+    switch[Display challenger]
+    accept[Display latest result]
+
+    matches --> confident
+    confident -->|No| empty
+    empty -->|No| keepWeak
+    empty -->|Yes| clear
+    confident -->|Yes| same
+    same -->|Yes| accept
+    same -->|No| majority
+    majority -->|No| keepVote
+    majority -->|Yes| margin
+    margin -->|Yes| switch
+    margin -->|No| persistent
+    persistent -->|Yes| switch
+    persistent -->|No| keepMargin
 ```
 
-Similarity is calculated as follows:
+With the default configuration:
+
+- a score below `0.55` is not confident;
+- one different top result cannot switch the display;
+- a challenger with enough votes and at least a `0.05` lead can switch;
+- a smaller-margin challenger switches after it is top-1 for all five history
+  entries, which is about 2.5 seconds at a 500 ms matching interval;
+- five consecutive windows without a confident result clear the display.
+
+Example: raw `Beluga Cat 0.854` can appear above `Thinking Baby 0.819` while
+Thinking Baby remains displayed. The lead is `0.035`, below the `0.05` fast-switch
+margin. If Beluga Cat stays top-1 for the complete five-entry history, it becomes
+the displayed result instead of being blocked forever.
+
+## 8. How Meme Images Become a Searchable Database
+
+The manifest is the source of truth. An image in the folder but absent from the
+manifest is not indexed.
+
+```mermaid
+flowchart TD
+    manifest[/manifest.json/]
+    validate[Validate IDs and paths]
+    images[/Meme image files/]
+    signature[Hash model and image sources]
+    cache{NPZ signature matches?}
+    load[(Load saved vectors)]
+    variants[Create original and mirrored variants]
+    mask[Segment reference foreground]
+    fallback[Use reference-only fallback]
+    vector[Build normalized vector]
+    save[(Save vectors and metadata)]
+
+    manifest --> validate
+    images --> validate --> signature
+    signature --> cache
+    cache -->|Yes| load
+    cache -->|No| variants --> mask
+    mask -->|Person found| vector
+    mask -->|No person| fallback --> vector
+    vector --> save
+```
+
+`MemeStore` rejects malformed entries, unsupported file extensions, duplicate
+file paths, missing files, and paths outside the meme directory. Multiple files
+may intentionally share one meme ID.
+
+`MemeEmbeddingDatabase.rebuild` creates original and mirrored vectors for each
+valid file. The current eight images therefore create sixteen reference vectors.
+During search, repeated IDs and mirrored variants are grouped by meme ID, and only
+their highest score participates in final ranking.
+
+`meme_embeddings.npz` stores:
+
+- the normalized vector matrix;
+- model name and vector dimension;
+- source signature and creation time;
+- meme ID, name, relative image path, and variant for every vector.
+
+Changing the model, manifest details, or image contents changes the signature and
+causes an automatic rebuild. Saving uses a temporary file followed by atomic
+replacement, so a partial write does not replace a valid database.
+
+## 9. How the Encoder Works
+
+`app/embeddings/encoder.py` is the numeric core. Read it after understanding the
+surrounding flow.
+
+For a live frame, `GestureEncoder.extract_subject_mask`:
+
+1. resizes the image to 192 × 192;
+2. converts BGR to RGB;
+3. scales and normalizes pixels for PPHumanSeg;
+4. performs one OpenCV DNN forward pass;
+5. chooses background or person for every pixel;
+6. resizes and cleans the mask;
+7. keeps the largest valid foreground component.
+
+`encode_mask` normalizes the foreground into a square and combines four geometric
+descriptions:
 
 ```text
-face score = 0.85 * expression similarity + 0.15 * geometry similarity
-visual score = 0.70 * face score + 0.30 * shape score
-
-body + hands = 0.55 * pose + 0.30 * hands + 0.15 * visual
-body only   = 0.65 * pose + 0.35 * visual
-hands only  = 0.55 * hands + 0.45 * visual
+45% silhouette occupancy
+25% signed distance field
+20% contour orientation histogram
+10% horizontal and vertical projections
 ```
 
-Without a shared face, the visual score is the shape score. Pose or hand evidence is used only when both descriptors contain that feature with enough jointly visible points. Landmark comparison removes translation and scale, preserves orientation, downweights depth, and uses visibility/presence confidence. The centered-hand fallback is attempted only when normal palm detection produces no valid hand; it covers close palms such as `stop-hand` without causing animal images to enter hand scoring.
+These percentages are component energy weights, not separate model votes. The
+final vector has 3,216 `float32` values and unit L2 length. Because vectors are
+normalized, cosine similarity is one matrix-vector multiplication:
 
-The index compares the camera descriptor with every original and mirrored meme variant, keeps the highest score per asset, and returns:
-
-- the best asset;
-- its similarity score;
-- the margin between the best and second-best scores.
-
-### Step 5: Live camera processing
-
-- `app/camera/worker.py` owns `cv2.VideoCapture` and runs in the camera thread.
-- `app/camera/conversion.py` converts BGR OpenCV arrays to Qt images and resizes matching frames.
-- `app/camera/viewport.py` contains bounded zoom, pan, and crop calculations.
-
-The preview and matching frame use the same normalized `CameraViewport`. Preview cropping happens in `CameraPanel`; matching cropping happens on the full-resolution OpenCV frame in `CameraWorker` before the frame is downscaled.
-
-```mermaid
-flowchart LR
-    Capture["Camera capture"] --> Mirror["Mirror BGR frame"]
-
-    Mirror --> QtImage["Convert to QImage"]
-    QtImage --> PreviewCrop["CameraPanel applies viewport"]
-    PreviewCrop --> Preview["Paint camera preview"]
-
-    Mirror --> MatchCrop["CameraWorker applies viewport"]
-    MatchCrop --> Resize["Downscale to detection width"]
-    Resize --> Pending["MainWindow latest-frame gate"]
-    Pending --> Describe["MatchingWorker builds descriptor"]
-    Describe --> Search["Search meme index"]
-    Search --> Confidence["MainWindow confidence gate"]
-    Confidence --> MemePanel["Paint selected meme"]
+```python
+scores = meme_vectors @ camera_vector
 ```
 
-### Step 6: UI and user interaction
+Color pixels do not enter the saved or searched vector.
 
-- `app/ui/main_window.py` owns the two panels and worker lifecycle.
-- `app/ui/camera_panel.py` paints the camera frame and handles zoom buttons, mouse wheel, and drag events.
-- `app/ui/meme_panel.py` displays the matched image with contain scaling.
+Stored references may use a GrabCut fallback when PPHumanSeg cannot find a human,
+which keeps animals and cartoons searchable. Live camera frames never use that
+fallback: they raise `NoSubjectError` so the room background cannot create a fake
+match.
 
-`CameraPanel` emits `viewport_changed` whenever zoom or position changes. `MainWindow` passes the immutable viewport value to `CameraWorker`. The worker protects its viewport state with a lock because the UI and camera loop operate on different threads.
+## 10. Threads and Signal Ownership
 
-## 3. Thread and Signal Model
+Mimlork uses three execution contexts:
 
-There are three execution contexts:
+| Context | Owns | Sends | Must not do |
+|---|---|---|---|
+| GUI thread | `MainWindow`, panels, labels, buttons | camera commands and inference requests | Run blocking camera/model loops |
+| Camera thread | `CameraWorker`, `VideoCapture` | preview frames and sampled match frames | Modify widgets |
+| Inference thread | encoder, database, matcher, stabilizer | `MatchUpdate` and rebuild completion | Modify widgets |
 
-| Context | Main responsibilities | Must not do |
-| --- | --- | --- |
-| GUI thread | Paint widgets, receive results, coordinate state | Run camera or model inference loops |
-| Camera thread | Read, mirror, crop, and resize camera frames | Directly modify widgets |
-| Matching thread | Build descriptors and search the meme index | Directly modify widgets |
+The most useful signal connections are in `MainWindow.start_camera` and
+`MainWindow._build_matching_pipeline`:
 
-```mermaid
-sequenceDiagram
-    participant UI as GUI thread
-    participant Camera as Camera thread
-    participant Match as Matching thread
-
-    Camera->>UI: frame_ready QImage
-    UI->>UI: CameraPanel.set_frame
-
-    Camera->>UI: match_frame_ready ndarray
-    alt No inference running
-        UI->>Match: match_frame_requested
-    else Inference already running
-        UI->>UI: replace pending frame with newest frame
-    end
-
-    Match->>UI: match_ready MatchResult
-    UI->>UI: apply threshold and margin gates
-    UI->>UI: update MemePanel when accepted
-    opt A pending frame exists
-        UI->>Match: dispatch newest pending frame
-    end
+```text
+CameraWorker.frame_ready          -> MainWindow.on_frame_ready
+CameraWorker.match_frame_ready    -> MainWindow.on_match_frame_ready
+MainWindow.match_frame_requested  -> InferenceWorker.process_frame
+InferenceWorker.match_ready       -> MainWindow.on_match_ready
+MainWindow.rebuild_embeddings_requested -> InferenceWorker.rebuild_database
 ```
 
-The `_match_in_flight` and `_pending_match_frame` fields in `MainWindow` are important. They guarantee that model inference processes at most one active frame plus one newest pending frame. Removing this gate can cause old camera frames to queue up and make the UI react several seconds late.
+Only the GUI thread changes visible widgets. Workers communicate through signals.
+On close, `MainWindow._stop_workers` stops both threads and closes the encoder.
 
-## 4. Confidence Gating
+## 11. Configuration
 
-`MainWindow.on_match_ready` applies two different checks:
+`configs/runtime.json` is parsed into `RuntimeConfig` by `app/config.py`.
 
-1. `min_similarity` rejects a weak best match. The default is `0.50`; the earlier `0.20` setting admitted visibly poor body matches from the shape fallback.
-2. `min_switch_margin` prevents switching away from the current meme when the top candidates are too close.
+| Setting | Current value | Effect |
+|---|---:|---|
+| `camera_index` | `0` | Default webcam |
+| `requested_width` | `2560` | Requested capture width |
+| `requested_height` | `1440` | Requested capture height |
+| `detection_width` | `640` | Maximum sampled-frame width sent to inference |
+| `match_interval_ms` | `500` | Time between matching samples |
+| `min_similarity` | `0.55` | Lowest score treated as confident |
+| `min_switch_margin` | `0.05` | Fast-switch lead over current result |
+| `result_history_size` | `5` | Stabilizer history length |
+| `top_k` | `5` | Number of raw results shown and returned |
 
-The first accepted result is allowed immediately. After a meme is displayed, a new winner must have enough separation from the runner-up. This is why debugging a match requires looking at both `similarity` and `margin` in the terminal log.
+Model, meme, and embedding paths must stay inside the project. When adding a new
+setting, update `app/models.py`, `app/config.py`, `configs/runtime.json`, its
+consumer, and relevant tests together.
 
-## 5. Important Invariants
+## 12. Where to Make Common Changes
 
-Preserve these rules when changing the code:
+| Goal | Start here | Then verify |
+|---|---|---|
+| Add or remove memes | images and `manifest.json` | rebuild cache, meme-pack tests, documented counts/examples |
+| Change matching thresholds | `runtime.json` | similarity tests and real camera score samples |
+| Change result stabilization | `similarity.py` | raw-versus-selected behavior and `test_similarity.py` |
+| Change vector geometry | `encoder.py` | dimension, database version, cache, tests, and docs |
+| Replace segmentation model | model file and `encoder.py` | preprocessing, license, model name, cache signature, docs |
+| Change zoom or crop | `viewport.py`, `camera_panel.py` | viewport and panel tests |
+| Change sampling or capture | `camera/worker.py` | latest-frame gate and camera behavior |
+| Change ranking or grouping | `database.py` | database and meme-pack tests |
+| Change controls or labels | `main_window.py` and panel files | offscreen UI test |
 
-- Only manifest-listed images participate in matching.
-- Asset IDs must be unique and file paths must remain inside the meme pack directory.
-- Camera frames are mirrored before both preview and matching.
-- Preview and matching must use the same zoom and pan viewport.
-- Crop before downscaling so zoomed matching retains camera detail.
-- UI widgets are updated only from the GUI thread.
-- Intermediate matching frames are replaced, never accumulated.
-- Original and mirrored meme descriptors must recompute face, pose, hand, and shape data independently.
-- Worker shutdown must release the camera, stop both threads, and close model objects.
+## 13. Debugging by Symptom
 
-## 6. Where to Make Common Changes
+| Symptom | Follow this path |
+|---|---|
+| Camera does not open | `CameraWorker._open_capture` → camera logs and permission |
+| Preview works but no matches | `match_frame_ready` → `LatestFrameGate` → `InferenceWorker.process_frame` |
+| Status says no person | `GestureEncoder.extract_subject_mask` → coverage checks |
+| Top-1 differs from displayed meme | `TemporalStabilizer.update` → history, threshold, and margin |
+| Wrong ordering or score | `MemeEmbeddingDatabase.search` → vector normalization and grouping |
+| Meme missing from all results | `manifest.json` → `MemeStore.load` → database rebuild |
+| Zoomed preview and matching disagree | `CameraViewport` and `CameraWorker._read_loop` |
+| UI freezes | look for camera/model/file work running on the GUI thread |
 
-| Goal | Primary files | Also check |
-| --- | --- | --- |
-| Add or rename a meme | `memes/pin-memes/manifest.json`, image file | `tests/test_meme_pack.py` |
-| Change camera resolution | `configs/runtime.json` | `app/config.py`, `app/models.py` |
-| Change zoom range or step | `app/camera/viewport.py` | `app/ui/camera_panel.py`, viewport tests |
-| Change drag or wheel behavior | `app/ui/camera_panel.py` | `tests/test_camera_panel.py` |
-| Change frame sampling | `app/camera/worker.py` | latest-frame gate in `MainWindow` |
-| Change landmark extraction | `app/similarity/landmarks.py` | `embedder.py`, gesture and meme-pack tests |
-| Change descriptor features | `app/similarity/embedder.py` | `landmarks.py`, `matcher.py`, gesture and meme-pack tests |
-| Change score weights | `app/similarity/matcher.py` | runtime matching behavior |
-| Change switching sensitivity | `configs/runtime.json` | `MainWindow.on_match_ready` |
-| Change panel layout or styling | `app/ui/main_window.py`, panel modules | offscreen UI tests |
-| Add a new config field | `app/models.py`, `app/config.py`, runtime JSON | every `RuntimeConfig` constructor |
+Use the status label for selected-state behavior and the debug label for raw
+top-K behavior. They intentionally answer different questions.
 
-## 7. How to Trace a Bug
+## 14. Tests as Executable Documentation
 
-### A meme is never selected
+Tests are grouped by the subsystem they explain:
 
-1. Confirm the file appears in `manifest.json`.
-2. Look for `Loaded ... meme assets` and `Built similarity index ...` logs.
-3. Run `tests/test_meme_pack.py` to verify manifest coverage and mirrored self-matching.
-4. Inspect the logged similarity and margin from `MainWindow`.
-5. Check face and landmark detection in `ImageEmbedder` and `MediaPipeLandmarkDetector`.
+| Test file | Behavior it documents |
+|---|---|
+| `test_camera_viewport.py` | zoom bounds, crop math, and pan clamping |
+| `test_camera_panel.py` | zoom controls and drag interaction |
+| `test_inference_gate.py` | one active job and newest pending frame |
+| `test_encoder.py` | vector shape, normalization, and color independence |
+| `test_database.py` | cache validity, grouping, ranking, and corruption handling |
+| `test_similarity.py` | threshold and temporal switching rules |
+| `test_meme_pack.py` | manifest coverage and reference self-matching |
+| `test_main_window.py` | basic controls and loaded database status |
 
-### The preview zooms but matching does not change
-
-1. Confirm `CameraPanel._set_viewport` emits `viewport_changed`.
-2. Confirm `MainWindow.on_camera_viewport_changed` updates `CameraWorker`.
-3. Confirm `CameraWorker._read_loop` crops with the current viewport before resizing.
-
-### The displayed result is delayed
-
-1. Inspect `_match_in_flight` and `_pending_match_frame` in `MainWindow`.
-2. Confirm only the newest pending frame is retained.
-3. Check inference duration before increasing camera sampling frequency.
-
-### The app hangs during exit
-
-1. Follow `MainWindow._stop_workers`.
-2. Confirm `CameraWorker.stop` sets its event.
-3. Confirm the capture loop exits and releases `VideoCapture`.
-4. Confirm both `QThread.wait` calls finish.
-
-## 8. Tests and Validation
-
-Run the automated suite from the repository root:
+Run the full checks from the repository root:
 
 ```bash
-.venv/bin/python -m unittest discover -v
-```
-
-Useful supporting checks:
-
-```bash
-.venv/bin/python -m compileall -q app tests
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m compileall -q app scripts tests
 .venv/bin/python -m pip check
 git diff --check
 ```
 
-The test modules have distinct purposes:
+Useful focused commands:
 
-- `tests/test_camera_viewport.py` checks zoom bounds, crop geometry, and pan clamping.
-- `tests/test_camera_panel.py` checks zoom controls and real mouse-drag interaction.
-- `tests/test_meme_pack.py` checks that every supported image is indexed and self-matches when mirrored.
+```bash
+.venv/bin/python -m unittest tests.test_similarity -v
+.venv/bin/python -m unittest tests.test_database -v
+.venv/bin/python -m scripts.build_meme_embeddings
+.venv/bin/python -m scripts.validate_samples path/to/camera-sample.jpg
+```
 
-Automated self-matching confirms that the pipeline can recognize its indexed inputs. It does not guarantee that every human recreation of a meme pose will score correctly. Real camera testing is still necessary when descriptor features or score weights change.
+Self-matching proves that each stored reference can find itself, including its
+mirrored form. It does not prove that a real human recreation will match the meme.
+Camera behavior still requires testing with real frames and camera permission.
 
-## 9. A Short End-to-End Trace
+## 15. A Practical Way to Learn the Codebase
 
-When reading unfamiliar code, follow one frame:
+Use these three short reading exercises:
 
-1. `CameraWorker._read_loop` reads and mirrors it.
-2. `CameraPanel.set_frame` receives a Qt copy for preview painting.
-3. `CameraWorker` crops the OpenCV frame with `CameraViewport` and downsizes it.
-4. `MainWindow.on_match_frame_ready` either dispatches it or saves it as the newest pending frame.
-5. `MatchingWorker.process_frame` calls `MemeEmbeddingIndex.search_frame`.
-6. `ImageEmbedder.embed_frame` builds face, body, hand, and shape descriptors.
-7. `MemeEmbeddingIndex.search` scores all original and mirrored asset variants.
-8. `MainWindow.on_match_ready` applies similarity and switch-margin gates.
-9. `MemePanel.set_image` displays the accepted result.
+1. **Trace startup:** begin at `app/main.py:main`, step into `MainWindow.__init__`,
+   and stop after `_build_matching_pipeline`.
+2. **Trace one frame:** begin at `CameraWorker._read_loop`, follow
+   `match_frame_ready`, and continue until `MainWindow.on_match_ready`.
+3. **Trace one meme:** begin with one entry in `manifest.json`, follow it through
+   `MemeStore`, `MemeEmbeddingDatabase.rebuild`, `search`, and `MemePanel.set_image`.
 
-If you understand those nine steps, you understand the central runtime path of Mimlork.
+For each exercise, write down only four things: input type, return type, signal
+emitted, and next function. This prevents implementation details from hiding the
+main flow.
+
+## 16. Invariants to Protect
+
+- PPHumanSeg is the only learned model in active code and model assets.
+- Color pixels never enter saved or searchable gesture vectors.
+- Live frames require a detected human foreground.
+- Every database vector is fixed-size, finite, and L2-normalized.
+- Reference paths remain inside the project and are stored relatively.
+- Multiple files may share an ID; one file cannot be listed twice.
+- Camera frames are mirrored before preview and matching.
+- Preview and matching use the same viewport.
+- Only one inference job runs at a time, with at most one pending frame.
+- Only the GUI thread changes widgets.
+- Workers release the camera and stop when the window closes.
+- Code, README, this guide, model inventory, and rebuild report stay synchronized.
