@@ -1,0 +1,2 @@
+1. Fix the errors at: /Users/trongkhiem/Developer/workspace/mimlork/app/embeddings/encoder.py, /Users/trongkhiem/Developer/workspace/mimlork/app/embeddings/database.py
+2. I need to change model of MODEL_NAME = "pphumanseg-silhouette-v1" to some model that is able to retrieve human's whole gesture + interior details then compares to the detail of the gestures in the meme. 

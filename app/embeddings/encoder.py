@@ -16,16 +16,17 @@ class NoSubjectError(ValueError):
 
 
 class GestureEncoder:
-    """Build a normalized, color-free gesture vector from one segmentation model.
+    """Build a normalized gesture-detail vector from one segmentation model.
 
     PPHumanSeg is the only learned model in the pipeline. Its binary foreground
-    mask is converted to geometry features; source-image color values never enter
-    the final vector.
+    mask locates the subject, then the encoder compares whole-body geometry plus
+    masked interior luminance and edge detail.
     """
 
-    MODEL_NAME = "pphumanseg-silhouette-v1"
+    MODEL_NAME = "pphumanseg-gesture-detail-v1"
     INPUT_SIZE = 192
-    EMBEDDING_DIMENSION = 3216
+    GEOMETRY_DIMENSION = 3216
+    EMBEDDING_DIMENSION = 5408
     _MIN_SUBJECT_COVERAGE = 0.015
     _MAX_SUBJECT_COVERAGE = 0.98
 
@@ -57,13 +58,14 @@ class GestureEncoder:
             if require_detected_subject:
                 raise NoSubjectError("No person was segmented in the camera frame")
             mask = _fallback_foreground_mask(image)
-        return encode_mask(mask)
+        return encode_subject(image, mask)
 
     def encode_file(self, image_path: Path) -> np.ndarray:
         data = np.fromfile(str(image_path), dtype=np.uint8)
         image = cv2.imdecode(data, cv2.IMREAD_COLOR)
         if image is None:
             raise ValueError(f"Could not load image file: {image_path}")
+        image = np.asarray(image)
         try:
             return self.encode_image(image)
         except cv2.error as exc:
@@ -99,11 +101,72 @@ class GestureEncoder:
         self._net = None
 
 
+def encode_subject(image: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Convert a subject crop to a fixed-length normalized gesture-detail vector."""
+    if image is None or image.size == 0:
+        raise ValueError("Cannot encode an empty image")
+    if image.ndim != 3 or image.shape[2] != 3:
+        raise ValueError("Expected a BGR image with three channels")
+    if mask.shape[:2] != image.shape[:2]:
+        raise ValueError("Subject mask shape must match image shape")
+
+    normalized_mask, normalized_image = _normalize_subject(mask, image, 96)
+    if normalized_image is None:
+        raise RuntimeError("Subject image normalization did not return an image")
+    geometry = _encode_normalized_mask(normalized_mask)
+
+    gray = cv2.cvtColor(normalized_image, cv2.COLOR_BGR2GRAY)
+    mask_float = (normalized_mask >= 128).astype(np.float32)
+    gray_float = gray.astype(np.float32) / 255.0
+    interior = gray_float * mask_float
+    foreground_values = interior[mask_float > 0.0]
+    if foreground_values.size:
+        interior = (interior - float(np.mean(foreground_values))) * mask_float
+
+    interior_32 = cv2.resize(
+        interior, (32, 32), interpolation=cv2.INTER_AREA
+    ).reshape(-1)
+
+    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+    edges = cv2.Canny(blurred, 48, 128)
+    edge_32 = cv2.resize(
+        (edges.astype(np.float32) / 255.0) * mask_float,
+        (32, 32),
+        interpolation=cv2.INTER_AREA,
+    ).reshape(-1)
+
+    gradient_x = cv2.Sobel(interior, cv2.CV_32F, 1, 0, ksize=3)
+    gradient_y = cv2.Sobel(interior, cv2.CV_32F, 0, 1, ksize=3)
+    magnitude, angle = cv2.cartToPolar(
+        gradient_x, gradient_y, angleInDegrees=True
+    )
+    interior_hog = _orientation_histogram(
+        magnitude * mask_float, angle % 180.0, cells=4, bins=9
+    )
+
+    vector = np.concatenate(
+        [
+            np.sqrt(0.60) * normalize_vector(geometry),
+            np.sqrt(0.20) * _normalize_or_zero(interior_32),
+            np.sqrt(0.12) * _normalize_or_zero(edge_32),
+            np.sqrt(0.08) * _normalize_or_zero(interior_hog),
+        ]
+    ).astype(np.float32)
+    if vector.size != GestureEncoder.EMBEDDING_DIMENSION:
+        raise RuntimeError(f"Unexpected embedding dimension: {vector.size}")
+    return normalize_vector(vector)
+
+
 def encode_mask(mask: np.ndarray) -> np.ndarray:
     """Convert a binary silhouette to a fixed-length normalized vector."""
     if mask is None or mask.size == 0:
         raise ValueError("Cannot encode an empty subject mask")
-    normalized_mask = _normalize_silhouette(mask, 96)
+    normalized_mask, _ = _normalize_subject(mask, None, 96)
+    return _encode_normalized_mask(normalized_mask)
+
+
+def _encode_normalized_mask(normalized_mask: np.ndarray) -> np.ndarray:
+    """Convert a normalized binary silhouette to geometry features."""
 
     mask_48 = cv2.resize(
         normalized_mask, (48, 48), interpolation=cv2.INTER_AREA
@@ -136,7 +199,7 @@ def encode_mask(mask: np.ndarray) -> np.ndarray:
             np.sqrt(0.10) * normalize_vector(projections),
         ]
     ).astype(np.float32)
-    if vector.size != GestureEncoder.EMBEDDING_DIMENSION:
+    if vector.size != GestureEncoder.GEOMETRY_DIMENSION:
         raise RuntimeError(f"Unexpected embedding dimension: {vector.size}")
     return normalize_vector(vector)
 
@@ -146,6 +209,14 @@ def normalize_vector(vector: np.ndarray) -> np.ndarray:
     norm = float(np.linalg.norm(array))
     if norm <= 1e-12:
         raise ValueError("Cannot normalize a zero-length gesture vector")
+    return array / norm
+
+
+def _normalize_or_zero(vector: np.ndarray) -> np.ndarray:
+    array = np.asarray(vector, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(array))
+    if norm <= 1e-12:
+        return np.zeros_like(array)
     return array / norm
 
 
@@ -228,7 +299,9 @@ def _fallback_foreground_mask(image: np.ndarray) -> np.ndarray:
     return fallback
 
 
-def _normalize_silhouette(mask: np.ndarray, size: int) -> np.ndarray:
+def _normalize_subject(
+    mask: np.ndarray, image: np.ndarray | None, size: int
+) -> tuple[np.ndarray, np.ndarray | None]:
     binary = np.where(mask >= 128, 255, 0).astype(np.uint8)
     points = cv2.findNonZero(binary)
     if points is None:
@@ -241,6 +314,7 @@ def _normalize_silhouette(mask: np.ndarray, size: int) -> np.ndarray:
     right = min(binary.shape[1], x + width + margin_x)
     bottom = min(binary.shape[0], y + height + margin_y)
     crop = binary[top:bottom, left:right]
+    image_crop = image[top:bottom, left:right] if image is not None else None
 
     side = max(crop.shape)
     canvas = np.zeros((side, side), dtype=np.uint8)
@@ -250,7 +324,20 @@ def _normalize_silhouette(mask: np.ndarray, size: int) -> np.ndarray:
         offset_y : offset_y + crop.shape[0],
         offset_x : offset_x + crop.shape[1],
     ] = crop
-    return cv2.resize(canvas, (size, size), interpolation=cv2.INTER_AREA)
+    normalized_mask = cv2.resize(canvas, (size, size), interpolation=cv2.INTER_AREA)
+    if image_crop is None:
+        return normalized_mask, None
+
+    image_canvas = np.zeros((side, side, 3), dtype=image.dtype)
+    image_canvas[
+        offset_y : offset_y + image_crop.shape[0],
+        offset_x : offset_x + image_crop.shape[1],
+    ] = image_crop
+    normalized_image = cv2.resize(
+        image_canvas, (size, size), interpolation=cv2.INTER_AREA
+    )
+    normalized_image = np.where(normalized_mask[..., None] >= 128, normalized_image, 0)
+    return normalized_mask, normalized_image
 
 
 def _orientation_histogram(

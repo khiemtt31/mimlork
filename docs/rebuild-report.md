@@ -11,7 +11,7 @@ The replaced parts were descriptor generation, landmark decoding, multi-model sc
 ## Implemented Migration
 
 1. Added one local PPHumanSeg foreground model.
-2. Added a fixed-size vector built only from binary mask geometry.
+2. Added a fixed-size vector built from binary mask geometry.
 3. Added normalized cosine matrix search and max aggregation by meme ID.
 4. Added original/mirrored precomputation and a validated NPZ cache.
 5. Added automatic stale detection using model and image content hashes.
@@ -46,13 +46,13 @@ The YuNet-specific license was removed with YuNet. The Apache license remains fo
 
 The attached rebuild plan suggested CLIP/OpenCLIP/DINO as baseline whole-image encoders, while the latest user direction specifically requested foreground extraction and color-independent gesture comparison. This implementation follows that refinement with a single segmentation model plus deterministic geometry encoding.
 
-This intentionally optimizes for body outline and held gesture rather than semantic meaning or facial expression. It also avoids adding a second embedding model, which would recreate model-combination complexity.
+The current embedding contract is `pphumanseg-gesture-detail-v1`: one PPHumanSeg mask locates the subject, then deterministic features compare whole-body silhouette geometry plus masked grayscale texture, interior edges, and interior gradient orientation. It still avoids adding a second embedding model, which would recreate model-combination complexity.
 
 ## Known Limitations
 
-- Human silhouettes cannot distinguish many internal facial expressions.
+- The deterministic interior-detail features can help with clothing folds, facial contrast, and props inside the subject, but they are still not semantic face-expression recognition.
 - Non-human references use a deterministic fallback, but live detection is human-only.
-- Similar silhouettes may remain ambiguous even when their source images differ greatly.
+- Similar gestures may remain ambiguous when source images differ in ways not captured by masked luminance and edges.
 - One combined mask does not separate multiple people.
 - Text or props overlapping the foreground can alter its outline.
 - Temporal stabilization trades immediate switches for a steadier display. A
@@ -64,6 +64,6 @@ This intentionally optimizes for body outline and held gesture rather than seman
 
 1. Capture several camera recreations per meme and record top-five scores and confusion pairs.
 2. Add more references to ambiguous meme IDs before changing the architecture.
-3. Test subject-mask-only background augmentation to verify color/background invariance.
+3. Test subject-mask-only background augmentation to verify background invariance and measure how masked interior detail changes scores.
 4. Tune `min_similarity`, history size, and switch margin from observed score distributions.
 5. If facial memes remain unusable, evaluate one contrastively fine-tuned silhouette/edge encoder. Keep production inference as one vector and cosine search; do not restore specialized model voting.

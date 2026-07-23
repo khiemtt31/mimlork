@@ -8,14 +8,14 @@ behavior lives and how data moves through the Python code.
 ## 1. The One-Minute Mental Model
 
 Mimlork is one local desktop application. It reads webcam frames, turns the visible
-person into a color-free silhouette vector, compares that vector with cached meme
+person into a gesture-detail vector, compares that vector with cached meme
 vectors, and displays a stable result.
 
 ```mermaid
 flowchart LR
     webcam[/Webcam frame/]
     viewport[Mirror and crop]
-    encoder[Create silhouette vector]
+    encoder[Create gesture-detail vector]
     database[(Meme vectors)]
     search[Rank by cosine similarity]
     stabilizer[Choose stable result]
@@ -33,7 +33,7 @@ Four ideas explain most of the repository:
 | Qt signal | A message sent from one object to another | `MainWindow` signal connections |
 | Worker thread | A place for camera or model work that must not freeze the UI | `CameraWorker`, `InferenceWorker` |
 | Subject mask | A black-and-white image where white means foreground person | `GestureEncoder.extract_subject_mask` |
-| Embedding | A fixed list of 3,216 numbers describing silhouette geometry | `encode_mask` |
+| Embedding | A fixed list of 5,408 numbers describing subject geometry and interior detail | `encode_subject` |
 | Stabilizer | Logic that stops a single noisy frame from immediately changing the displayed meme | `TemporalStabilizer` |
 
 ## 2. Repository Map
@@ -52,7 +52,7 @@ mimlork/
 │   │   ├── viewport.py          zoom, pan, and crop calculations
 │   │   └── conversion.py        OpenCV-to-Qt image conversion and resizing
 │   ├── embeddings/
-│   │   ├── encoder.py           PPHumanSeg mask and 3,216-value vector
+│   │   ├── encoder.py           PPHumanSeg mask and 5,408-value vector
 │   │   ├── database.py          NPZ cache, cosine search, and ranking
 │   │   └── similarity.py        score helper and temporal stabilizer
 │   ├── memes/
@@ -92,7 +92,7 @@ Do not begin with the 278-line encoder. Follow one path through the application:
 | 6 | `app/memes/matcher.py` | Where are encoding and search joined? |
 | 7 | `app/embeddings/database.py` | How are candidates scored and ranked? |
 | 8 | `app/embeddings/similarity.py` | Why can raw top-1 differ from the displayed meme? |
-| 9 | `app/embeddings/encoder.py` | How is the silhouette vector built? |
+| 9 | `app/embeddings/encoder.py` | How is the gesture-detail vector built? |
 | 10 | matching files in `tests/` | What behavior must remain true? |
 
 For a first pass, read only class names, method names, signal connections, and
@@ -110,7 +110,7 @@ Subject mask
     np.ndarray, black/white, height × width
 
 Gesture vector
-    np.ndarray, float32, shape (3216,), L2 norm = 1
+    np.ndarray, float32, shape (5408,), L2 norm = 1
 
 Raw matches
     tuple[MatchResult, ...], sorted best score first
@@ -333,25 +333,27 @@ For a live frame, `GestureEncoder.extract_subject_mask`:
 6. resizes and cleans the mask;
 7. keeps the largest valid foreground component.
 
-`encode_mask` normalizes the foreground into a square and combines four geometric
-descriptions:
+`encode_subject` normalizes the foreground and masked image crop into a square and
+combines geometry with interior detail:
 
 ```text
-45% silhouette occupancy
-25% signed distance field
-20% contour orientation histogram
-10% horizontal and vertical projections
+60% geometry vector from silhouette occupancy, distance field, contour orientation, and projections
+20% masked grayscale interior texture
+12% masked interior edge occupancy
+8% masked interior gradient orientation
 ```
 
 These percentages are component energy weights, not separate model votes. The
-final vector has 3,216 `float32` values and unit L2 length. Because vectors are
+final vector has 5,408 `float32` values and unit L2 length. Because vectors are
 normalized, cosine similarity is one matrix-vector multiplication:
 
 ```python
 scores = meme_vectors @ camera_vector
 ```
 
-Color pixels do not enter the saved or searched vector.
+Raw RGB channels do not enter the saved or searched vector, but masked luminance
+and edge detail do. `encode_mask` still exists as the 3,216-value geometry helper
+used by tests and by the full subject encoder.
 
 Stored references may use a GrabCut fallback when PPHumanSeg cannot find a human,
 which keeps animals and cartoons searchable. Live camera frames never use that

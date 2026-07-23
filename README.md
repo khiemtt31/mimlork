@@ -3,7 +3,7 @@
 Mimlork is a local macOS-first desktop app that matches a live webcam gesture to local meme images. Version 0.2 replaces the former face, expression, pose, palm, and hand model stack with one foreground model and one measurable similarity operation.
 
 ```text
-image → PPHumanSeg mask → normalized silhouette vector → cosine similarity
+image → PPHumanSeg subject crop → normalized gesture-detail vector → cosine similarity
 ```
 
 Normal use is offline. Frames are not uploaded, and the app does not require a server, browser runtime, or external API.
@@ -23,12 +23,15 @@ The main window provides a mirrored camera preview, matched meme image, meme nam
 
 ## How Matching Works
 
-PPHumanSeg is the only pretrained model. It extracts the primary human foreground from each camera frame and human meme reference. Mimlork then discards the image pixels and builds a 3,216-value vector from only the binary mask:
+PPHumanSeg is the only pretrained model. It extracts the primary human foreground from each camera frame and human meme reference. Mimlork then builds a 5,408-value vector from whole-subject geometry plus masked interior detail:
 
 - normalized 48×48 silhouette occupancy;
 - signed foreground/background distance field;
 - contour-orientation histograms;
-- horizontal and vertical silhouette projections.
+- horizontal and vertical silhouette projections;
+- masked grayscale interior texture;
+- masked interior edge occupancy;
+- masked interior gradient-orientation histograms.
 
 Each component and the combined vector are L2-normalized. Meme references are compared with a camera vector by cosine similarity:
 
@@ -36,7 +39,7 @@ Each component and the combined vector are L2-normalized. Meme references are co
 score = float(meme_vectors @ camera_vector)
 ```
 
-RGB, clothing color, skin tone, background color, face classes, landmark coordinates, and model-voting weights are not present in the searchable vector. The foreground model itself necessarily receives RGB input to produce its binary mask.
+Raw RGB channels, background color, face classes, landmark coordinates, and model-voting weights are not present in the searchable vector. Interior detail is based on masked luminance and edges, so clothing folds, facial contrast, and props inside the detected subject can affect matching. The foreground model itself necessarily receives RGB input to produce its subject mask.
 
 For animal, cartoon, or other non-human meme references, a deterministic reference-only GrabCut fallback creates a binary foreground mask. A live frame must contain a person segmented by PPHumanSeg; otherwise the status area reports `No person detected` and the matcher does not force a result.
 
@@ -81,11 +84,11 @@ Low-confidence results below `min_similarity` are rejected. A five-result rollin
 
 ```mermaid
 flowchart LR
-    Files["Manifest meme references"] --> Build["Build original and mirrored mask vectors"]
+    Files["Manifest meme references"] --> Build["Build original and mirrored gesture-detail vectors"]
     Build --> Cache["Validated NPZ database"]
     Camera["Mirrored camera frame"] --> Segment["One PPHumanSeg inference"]
     Segment --> Mask["Binary human mask"]
-    Mask --> Vector["Color-free geometry vector"]
+    Mask --> Vector["Gesture-detail vector"]
     Cache --> Search["Cosine similarity and max per meme ID"]
     Vector --> Search
     Search --> Stable["Threshold and temporal stabilization"]
@@ -134,12 +137,12 @@ git diff --check
 
 ## Known Limitations
 
-- Silhouettes represent held body/arm gestures well but do not encode internal facial expressions such as an eyebrow raise.
+- The vector now captures some internal contrast and edge detail, but it is still not a face-expression classifier and can miss subtle expressions such as an eyebrow raise.
 - PPHumanSeg is human-specific. Animal/cartoon fallbacks are available for stored references, not live subject detection.
 - Normalizing translation and scale improves pose comparison but removes some original composition information.
 - Similar outlines can produce high scores; the default threshold is a starting point and should be calibrated with real webcam recreations.
 - Static vectors cannot recognize motion sequences such as waving.
-- Text overlays are ignored only when they remain outside the extracted foreground; text crossing a subject can affect the mask.
+- Text overlays are ignored only when they remain outside the extracted foreground; text crossing a subject can affect the mask and interior detail.
 - Crowded scenes are represented as one combined foreground mask.
 - Matching frames are downscaled for performance, and camera hardware may negotiate a lower resolution than requested.
 

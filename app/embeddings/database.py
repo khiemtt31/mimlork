@@ -19,7 +19,7 @@ from app.paths import project_root
 
 
 logger = logging.getLogger(__name__)
-_DATABASE_VERSION = 1
+_DATABASE_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -69,9 +69,10 @@ class MemeEmbeddingDatabase:
             if image is None:
                 logger.warning("Skipping corrupted meme reference: %s", asset.file)
                 continue
+            image = np.asarray(image)
             for variant, source in (
                 ("original", image),
-                ("mirrored", cv2.flip(image, 1)),
+                ("mirrored", np.asarray(cv2.flip(image, 1))),
             ):
                 try:
                     vector = self._encoder.encode_image(source)
