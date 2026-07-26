@@ -147,3 +147,25 @@ git diff --check
 - Matching frames are downscaled for performance, and camera hardware may negotiate a lower resolution than requested.
 
 See `docs/rebuild-report.md` for the audit, migration/removal report, and recommended experiments. See `guideline.md` for the codebase reading guide.
+
+## GitHub Automation
+
+The `CI` workflow validates Python 3.14 on every push and pull request with Qt
+configured for offscreen tests. The `Pages` workflow builds and deploys the
+static project documentation and illustrative browser demo whenever `main`
+changes.
+
+Build the exact Pages artifact locally with:
+
+```bash
+python -m scripts.build_pages --output build/pages
+```
+
+Open `build/pages/index.html` directly in a browser. The generated site includes
+only representative images listed by `memes/pin-memes/manifest.json`; the build
+rejects paths outside that meme pack. The command can be rerun safely: it
+replaces only an output directory marked as a prior Mimlork Pages build.
+
+To publish, set the repository's Pages source to **GitHub Actions**. GitHub Pages
+hosts only the static documentation and mock scenarios; the real webcam,
+PPHumanSeg, OpenCV, and PySide6 runtime remains in the local desktop app.
