@@ -1,5 +1,32 @@
+# Python bytecode and caches
 __pycache__/
 *.py[cod]
-*.egg-info/
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+.coverage
+.coverage.*
+htmlcov/
+**/__pycache__/**
+
+# Virtual environments and local environment files
 .venv/
+venv/
+env/
+.env
+.env.*
+
+# Build and packaging output
+build/
+dist/
+*.egg-info/
+
+# Editor and OS metadata
 .DS_Store
+.idea/
+.vscode/
+
+# Local runtime output
+*.log
