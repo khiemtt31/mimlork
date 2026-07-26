@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta
+      name="description"
+      content="Mimlork project documentation and static gesture-to-meme matcher demonstration."
+    >
+    <meta name="theme-color" content="#0d0e0e">
+    <title>Mimlork | Local gesture-to-meme matching</title>
+    <link rel="stylesheet" href="styles.css">
+    <script src="demo-data.js" defer></script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="#demo" aria-label="Mimlork home">
+        <span class="brand-mark" aria-hidden="true">M</span>
+        <span>Mimlork</span>
+      </a>
+      <nav aria-label="Primary navigation">
+        <a href="#demo">Demo</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#run">Run locally</a>
+        <a href="https://github.com/khiemtt31/mimlork">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="intro" id="demo">
+        <div class="intro-copy">
+          <p class="eyebrow">Local desktop matcher</p>
+          <h1>Mimlork</h1>
+          <p class="lede">
+            Match a live webcam gesture to a local meme with one foreground
+            model and measurable cosine similarity.
+          </p>
+          <div class="privacy-note">
+            <span class="privacy-dot" aria-hidden="true"></span>
+            Webcam frames stay on the device.
+          </div>
+        </div>
+
+        <section class="matcher" aria-labelledby="matcher-title">
+          <div class="matcher-heading">
+            <div>
+              <p class="section-kicker">Interactive demonstration</p>
+              <h2 id="matcher-title">Gesture matcher</h2>
+            </div>
+            <div class="status" aria-live="polite">
+              <span class="status-light" aria-hidden="true"></span>
+              <span id="matcherStatus">Ready</span>
+            </div>
+          </div>
+
+          <p class="demo-disclaimer">
+            Browser demo illustrates the workflow; real matching runs in the
+            desktop app.
+          </p>
+
+          <div class="matcher-workspace">
+            <div class="camera-simulator">
+              <div class="camera-label">
+                <span>Illustrated camera input</span>
+                <span>640 px detection</span>
+              </div>
+              <div class="camera-frame" aria-hidden="true">
+                <span class="frame-corner frame-corner-a"></span>
+                <span class="frame-corner frame-corner-b"></span>
+                <div class="subject-figure">
+                  <span class="subject-head"></span>
+                  <span class="subject-body"></span>
+                  <span class="subject-arm subject-arm-left"></span>
+                  <span class="subject-arm subject-arm-right"></span>
+                </div>
+                <div class="scan-line"></div>
+              </div>
+              <div
+                class="scenario-list"
+                id="scenarioList"
+                aria-label="Choose a mock camera scenario"
+              ></div>
+            </div>
+
+            <div class="result-panel">
+              <div class="result-image-wrap">
+                <img id="resultImage" alt="">
+                <span class="result-badge">Top match</span>
+              </div>
+              <div class="result-summary">
+                <div>
+                  <p class="result-label">Matched meme</p>
+                  <h3 id="resultName">Loading demo...</h3>
+                </div>
+                <strong id="resultScore">--</strong>
+              </div>
+              <ol class="ranking" id="ranking" aria-label="Top matches"></ol>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <section class="pipeline" id="architecture" aria-labelledby="pipeline-title">
+        <div class="section-heading">
+          <p class="section-kicker">Architecture</p>
+          <h2 id="pipeline-title">One model. One vector. One comparison.</h2>
+          <p>
+            PPHumanSeg finds the primary human foreground. Mimlork turns the
+            normalized subject into a 5,408-value gesture-detail vector, then
+            ranks stored references by cosine similarity.
+          </p>
+        </div>
+        <ol class="pipeline-steps">
+          <li>
+            <span class="step-number">01</span>
+            <h3>Segment</h3>
+            <p>Extract the human subject from a mirrored camera frame.</p>
+          </li>
+          <li>
+            <span class="step-number">02</span>
+            <h3>Encode</h3>
+            <p>Combine silhouette geometry with masked luminance and edges.</p>
+          </li>
+          <li>
+            <span class="step-number">03</span>
+            <h3>Compare</h3>
+            <p>Score normalized vectors against original and mirrored references.</p>
+          </li>
+          <li>
+            <span class="step-number">04</span>
+            <h3>Stabilize</h3>
+            <p>Apply confidence, margin, and rolling-history controls.</p>
+          </li>
+        </ol>
+      </section>
+
+      <section class="docs-grid" id="run">
+        <article>
+          <p class="section-kicker">Install and run</p>
+          <h2>Python 3.14 on macOS</h2>
+          <pre><code>python3.14 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+python -m app.main</code></pre>
+          <p>
+            The desktop window starts camera matching automatically and keeps
+            inference in a dedicated worker so the preview remains responsive.
+          </p>
+        </article>
+
+        <article>
+          <p class="section-kicker">Validation</p>
+          <h2>Repository checks</h2>
+          <pre><code>.venv/bin/python -m unittest discover -v
+.venv/bin/python -m compileall -q app scripts tests
+.venv/bin/python -m pip check
+git diff --check</code></pre>
+          <p>
+            GitHub Actions runs the same checks with Qt in offscreen mode on
+            every push and pull request.
+          </p>
+        </article>
+      </section>
+
+      <section class="privacy" id="privacy">
+        <div>
+          <p class="section-kicker">Privacy model</p>
+          <h2>Local by design</h2>
+        </div>
+        <p>
+          Normal use is offline. Frames are not uploaded, and matching does not
+          require a server, browser runtime, account, or external API. The
+          browser experience on this page uses fixed illustrative scores and
+          does not access a camera.
+        </p>
+      </section>
+
+      <section class="limitations" id="limitations">
+        <div class="section-heading">
+          <p class="section-kicker">Current boundaries</p>
+          <h2>Known limitations</h2>
+        </div>
+        <ul>
+          <li>Subtle facial expressions can be missed.</li>
+          <li>Live subject detection is human-specific.</li>
+          <li>Static vectors cannot recognize motion sequences.</li>
+          <li>Similar outlines can produce high scores.</li>
+          <li>Crowded scenes become one combined foreground mask.</li>
+          <li>Thresholds still need calibration with real webcam recreations.</li>
+        </ul>
+      </section>
+    </main>
+
+    <footer>
+      <p>Mimlork is an offline-first desktop experiment.</p>
+      <a href="https://github.com/khiemtt31/mimlork">View source on GitHub</a>
+    </footer>
+
+    <noscript>
+      <p class="noscript-message">
+        JavaScript is required for the interactive matcher demonstration.
+      </p>
+    </noscript>
+  </body>
+</html>
